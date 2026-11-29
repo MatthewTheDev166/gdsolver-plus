@@ -83,24 +83,26 @@ inline const char* const kKeySettings[(size_t)Key::Count] = {
 inline bool hotkeysFocused();
 
 inline bool keyHeld(Key k) {
-    if (!g_keyDown[(size_t)k]) {
 #ifdef GEODE_IS_WINDOWS
-        if (k == Key::ReplayPanel && hotkeysFocused()) {
-            auto binds = Mod::get()->getSettingValue<std::vector<Keybind>>(kKeySettings[(size_t)k]);
-            if (!binds.empty() && binds.front().key == cocos2d::enumKeyCodes::KEY_RightShift) {
-                return (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+    if (hotkeysFocused()) {
+        auto binds = Mod::get()->getSettingValue<std::vector<Keybind>>(kKeySettings[(size_t)k]);
+        if (!binds.empty()) {
+            const auto code = binds.front().key;
+            if (k == Key::ReplayPanel && code == cocos2d::enumKeyCodes::KEY_RightShift) {
+                const bool down = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+                g_keyDown[(size_t)k] = down;
+                return down;
+            }
+            if (k == Key::SaveQuit && (code == cocos2d::enumKeyCodes::KEY_RightControl
+                                       || code == cocos2d::enumKeyCodes::KEY_RightContol)) {
+                const bool down = (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
+                g_keyDown[(size_t)k] = down;
+                return down;
             }
         }
-        if (k == Key::SaveQuit && hotkeysFocused()) {
-            auto binds = Mod::get()->getSettingValue<std::vector<Keybind>>(kKeySettings[(size_t)k]);
-            if (!binds.empty() && (binds.front().key == cocos2d::enumKeyCodes::KEY_RightControl
-                                   || binds.front().key == cocos2d::enumKeyCodes::KEY_RightContol)) {
-                return (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
-            }
-        }
-#endif
-        return false;
     }
+#endif
+    if (!g_keyDown[(size_t)k]) return false;
 #ifdef GEODE_IS_WINDOWS
     if (hotkeysFocused()) {
         auto binds = Mod::get()->getSettingValue<std::vector<Keybind>>(kKeySettings[(size_t)k]);
@@ -492,9 +494,10 @@ inline void pollHotkeys() {
         }
     }
     s_f9Down = f9;
-    // Save-and-quit partial solve: hold Key::SaveQuit (Right Ctrl by default) for 1.0s while solving.
+    // Save-and-quit partial solve (or early-stop partial Count): hold Key::SaveQuit (Right Ctrl by default) for 1.0s.
     bool sq = keyHeld(Key::SaveQuit);
-    if (sq && solveSession() && !showingSolve()) {
+    const bool fcCounting = (g_frameCountCountingHook && g_frameCountCountingHook());
+    if (sq && (showingSolve() || fcCounting)) {
         const auto now = std::chrono::steady_clock::now();
         if (!s_saveQuitDown) {
             s_saveQuitSince = now;
@@ -506,7 +509,10 @@ inline void pollHotkeys() {
             if (heldSec >= 1.0) {
                 s_saveQuitTriggered = true;
                 g_saveQuitHoldRem = 0.0;
-                if (dpsolve::savePartialAndQuit()) {
+                if (fcCounting) {
+                    log::info("hotkey: SaveQuit held 1.0s -> saving partial count and starting replay");
+                    if (g_frameCountAbortHook) g_frameCountAbortHook();
+                } else if (dpsolve::savePartialAndQuit()) {
                     log::info("hotkey: SaveQuit held 1.0s -> saving partial solve and quitting");
                 }
             }

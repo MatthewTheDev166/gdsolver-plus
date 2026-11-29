@@ -2280,6 +2280,51 @@ void humanGapJumpTiming() {
         check(pFlat == 0,
               "human gap jump: continuous flat platform past 220*sc returns 0 even when near truncates earlier");
     }
+
+    {
+        std::vector<dp::Obj> objs;
+        for (int i = 0; i < 10; ++i) objs.push_back(mkSolid(400 + i, 15.0 + 30.0 * i, 15.0));
+        dp::Obj pitSpike{};
+        pitSpike.uid = 499;
+        pitSpike.type = 2;
+        pitSpike.cx = 315.0;
+        pitSpike.cy = 15.0; // inside pit below y=30 platform top
+        pitSpike.hw = 15.0;
+        pitSpike.hh = 15.0;
+        objs.push_back(pitSpike);
+        dp::XSlice slice(objs);
+        std::vector<const dp::Obj*> near;
+        for (const auto& o : objs) near.push_back(&o);
+        const int pEdge = dp::groundJumpTimingPenalty(near, noSlps, noPads, 283.0, 45.0, half, 1.0,
+                                                      false, false, &slice, nullptr);
+        const int pEarly38 = dp::groundJumpTimingPenalty(near, noSlps, noPads, 262.0, 45.0, half, 1.0,
+                                                         false, false, &slice, nullptr);
+        const int pLate4 = dp::groundJumpTimingPenalty(near, noSlps, noPads, 296.0, 45.0, half, 1.0,
+                                                       false, false, &slice, nullptr);
+        const int pAirEdge = dp::groundJumpTimingPenalty(near, noSlps, noPads, 283.0, 60.0, half, 1.0,
+                                                         false, false, &slice, nullptr, 24.0);
+        const int pAirEarly = dp::groundJumpTimingPenalty(near, noSlps, noPads, 240.0, 60.0, half, 1.0,
+                                                          false, false, &slice, nullptr, 24.0);
+        check(pEdge <= 2 && pEarly38 > 50 && pLate4 > 50 && pAirEdge <= 2 && pAirEarly > 50,
+              "human gap jump: ignores pit spike below ledge, penalizes early/late and buffered jumps");
+
+        std::vector<dp::Obj> rotPlat;
+        for (int i = 0; i < 10; ++i) {
+            dp::Obj b = mkSolid(500 + i, 15.0 + 30.0 * i, 15.0);
+            b.oriented = 1;
+            b.rot = 90.0;
+            rotPlat.push_back(b);
+        }
+        dp::XSlice rotSlice(rotPlat);
+        std::vector<const dp::Obj*> rotNear;
+        for (const auto& o : rotPlat) rotNear.push_back(&o);
+        const int pRotEdge = dp::groundJumpTimingPenalty(rotNear, noSlps, noPads, 283.0, 45.0, half, 1.0,
+                                                         false, false, &rotSlice, nullptr);
+        const int pRotLate9 = dp::groundJumpTimingPenalty(rotNear, noSlps, noPads, 291.0, 45.0, half, 1.0,
+                                                          false, false, &rotSlice, nullptr);
+        check(pRotEdge <= 2 && pRotLate9 > 60,
+              "human gap jump: 90-deg axis-aligned blocks extend ledge and strongly penalize late jumps");
+    }
 }
 
 void humanPortalEnforcement() {

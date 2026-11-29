@@ -3026,27 +3026,47 @@ inline int searchLayers(E& e, const Rules& rules, SearchResult& out) {
                             const double sc = std::max(1.0, (double)((s.dx > 0.f) ? s.dx : 1.298f) / 1.298);
                             const int jumpPen = groundJumpTimingPenalty(
                                 near, slps, pads, kx, ky, half, sc, kid.s.rev != 0, kid.s.flip != 0,
-                                nearSlice, dyn);
+                                nearSlice, dyn, 24.0 * mScale);
                             if (jumpPen > 0) addTight(jumpPen);
                         }
+                    } else if (!s.grounded && !kid.s.grounded && !s.dashing
+                               && kid.s.usedOrb == nullptr && kid.s.usedPad == nullptr
+                               && (s.mode == 0 || s.mode == 5) && input == 1 && s.action == 1
+                               && ((s.flip == 0 && s.vy <= 0.f && kid.s.vy > 2.f)
+                                   || (s.flip != 0 && s.vy >= 0.f && kid.s.vy < -2.f))) {
+                        // Catch a hold begun >22px in the air that lands and jumps in one tick
+                        const double sc = std::max(1.0, (double)((s.dx > 0.f) ? s.dx : 1.298f) / 1.298);
+                        const int jumpPen = groundJumpTimingPenalty(
+                            near, slps, pads, kx, ky, half, sc, kid.s.rev != 0, kid.s.flip != 0,
+                            nearSlice, dyn, 24.0 * mScale);
+                        if (jumpPen > 0) addTight(jumpPen);
                     }
 
-                    // 8. Orbs (Human Buffering vs Late Unbuffered Clicks):
+                    // 8. Orbs (Human Buffering vs Late/Early Unbuffered Clicks):
                     if (kid.s.usedOrb != nullptr && kid.s.usedOrb != s.usedOrb) {
                         const double orbOff = (kid.s.rev ? (kid.s.usedOrb->cx - kx) : (kx - kid.s.usedOrb->cx));
                         const bool bufferedOrb = (s.action == 1 && age >= 2);
                         if (!bufferedOrb) {
-                            if (orbOff > 9.0)       addTight(28);
-                            else if (orbOff > 3.0)  addTight(14);
-                            else if (orbOff > -2.0) addTight(4);
+                            if (orbOff > 9.0)        addTight(28);
+                            else if (orbOff > 3.0)   addTight(14);
+                            else if (orbOff > -2.0)  addTight(4);
+                            else if (orbOff < -11.0) addTight(6);
                         }
                     }
 
                     // 9. Avoid Skipping Intended Portals (Soft Penalty, Fake-Portal Safe):
                     if (const int portPen = humanPortalSkipPenalty(s, kid.s, ports, env.spds, half); portPen > 0) {
                         addTight(portPen);
-                        if (hazardTightHere(near, slps, kx, ky, half, 14.0 * mScale, 3.0 * speedScale)) {
+                        const bool tightWallGap =
+                            hazardTightHere(near, slps, kx, ky, half, 16.0 * mScale, 3.0 * speedScale)
+                            || humanSolidTightHere(near, slps, kx, ky, half, 14.0 * mScale, 3.0 * speedScale,
+                                                   false, kid.s.flip != 0);
+                        if (tightWallGap) {
                             addTight(200000);
+                            if (g_portalDodgeMargin > 0.0 && portPen >= 50000
+                                && (s.mode == 4 || (s.dual && s.mode2 == 4))) {
+                                DIE_AS(kDeathRule, "glitch/portal-gap-skip", nullptr);
+                            }
                         }
                     }
                     if (const int spamPen = humanWavePortalSpamPenalty(s, kid.s, input, ports, half); spamPen > 0) {

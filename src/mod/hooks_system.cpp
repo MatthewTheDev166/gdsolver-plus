@@ -134,6 +134,7 @@ class $modify(FMODAudioEngine) {
     }
     void playMusic(std::string path, bool shouldLoop, float fadeInTime, int channel) {
         if (audio::silent()) { notedBlocked("music", path); return; }
+        if (audio::g_resetHold) return;
         // A seek restarts the level, and the restart starts the song from the top. Hold the call
         // instead of making it; audio::sync plays it when the seek lands, seeked to where the
         // game arrived. Muting or pausing after the fact is a frame too late -- that frame is the
@@ -153,6 +154,7 @@ class $modify(FMODAudioEngine) {
     // the same contract the originals have, and outside a driven session both gates are false, so
     // ordinary play is untouched.
     void loadAndPlayMusic(std::string path, unsigned int time, int musicID) {
+        if (audio::g_resetHold) return;
         if (audio::silent() || audio::effectsMuted()) {
             if (audio::effectsMuted()) audio::noteSeekMusic("loadAndPlayMusic refused", path);
             notedBlocked("loadAndPlayMusic", path);
@@ -164,6 +166,7 @@ class $modify(FMODAudioEngine) {
     void queueStartMusic(std::string path, float pitch, float unk, float volume, bool loop,
                          int start, int end, int fadeIn, int fadeOut, int musicID, bool p10,
                          int channelID, bool noPrepare, bool dontReset) {
+        if (audio::g_resetHold) return;
         if (audio::silent() || audio::effectsMuted()) {
             if (audio::effectsMuted()) audio::noteSeekMusic("queueStartMusic refused", path);
             notedBlocked("queueStartMusic", path);
@@ -172,6 +175,11 @@ class $modify(FMODAudioEngine) {
         notedSound("queueStartMusic", path);
         FMODAudioEngine::queueStartMusic(path, pitch, unk, volume, loop, start, end, fadeIn,
                                          fadeOut, musicID, p10, channelID, noPrepare, dontReset);
+    }
+    void startMusic(int start, int end, int fadeIn, int fadeOut, bool loop,
+                    int musicID, bool noResume, bool dontReset) {
+        if (audio::g_resetHold) return;
+        FMODAudioEngine::startMusic(start, end, fadeIn, fadeOut, loop, musicID, noResume, dontReset);
     }
     int queuePlayEffect(std::string path, float speed, float unk, float volume, float pitch,
                         bool fft, bool reverb, int start, int end, int fadeIn, int fadeOut,

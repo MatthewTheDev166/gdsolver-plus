@@ -3,6 +3,7 @@
 #include "mod/level_slice.hpp"
 #include "mod/takeover.hpp"         // the human takeover's line under the badge
 #include "mod/replay_panel.hpp"     // GD's record of the deepest verified attempt, in the free corner
+#include "mod/frame_counter.hpp"    // Frame-window counter & NaNDL showcase HUD
 
 using namespace p1;
 
@@ -206,15 +207,22 @@ inline void fillBotBadge(geode::Label* lbl) {
     // mode a dozen times rather than getting on with one job.
     // A person playing through a takeover (mod/takeover.hpp) is still a bot session -- nothing it
     // does is recorded -- and the badge says whose input it is.
-    const int mode = showingSolve() ? 1 : takeover::personDriving() ? 2 : 0;
-    const int prof = (mode == 1) ? g_cfg.solveProfile : PROFILE_NORMAL;
+    const int mode = framecount::isCounting() ? 3
+                   : framecount::isViewing() ? 4
+                   : showingSolve() ? 1
+                   : takeover::personDriving() ? 2 : 0;
+    const int prof = (mode != 2) ? g_cfg.solveProfile : PROFILE_NORMAL;
     static int s_wasProf = -1;
     if (!*lbl->getString() || mode != s_wasMode || prof != s_wasProf) {
         s_wasMode = mode;
         s_wasProf = prof;
         std::string text = "GDSOLVER BOT " + s_version
-                         + (mode == 1 ? " - SOLVING" : mode == 2 ? " - HUMAN INPUT" : " - REPLAY");
-        if (mode == 1 && prof != PROFILE_NORMAL) {
+                         + (mode == 1 ? " - SOLVING"
+                          : mode == 2 ? " - HUMAN INPUT"
+                          : mode == 3 ? " - COUNTING"
+                          : mode == 4 ? " - REPLAY COUNT"
+                          : " - REPLAY");
+        if (mode != 2 && prof != PROFILE_NORMAL) {
             text += std::string(" [") + uiProfileName(prof) + "]";
         }
         lbl->setString(text.c_str());
@@ -452,10 +460,17 @@ inline void updateOverlays(cocos2d::CCNode* gameLayer) {
     // 3. the keys, the current speed and whether time is stopped. Only while the mod is
     //    driving: during ordinary play these keys do nothing, and a legend for them on screen
     //    reads as "the mod is running something", which is exactly the wrong impression
+    const float fcTopY = cur.y;
     auto* keys = overlayLabel(parent, KEYS_TAG, "keys-hud"_spr, "chatFont.fnt", 0.5f,
-                              show && botDriving(), cur);
+                              show && botDriving() && !framecount::isActive(), cur);
     fillKeysHud(keys);
     overlayAdvance(keys, cur);
+    // 3b. Frame-Window Counter / Replay Count showcase HUD and world overlays
+    if (framecount::isActive()) {
+        framecount::updateOverlay(parent, PlayLayer::get(), fcTopY);
+    } else {
+        framecount::clearSceneOverlays();
+    }
     // 4. the iteration map (F10). It owns its own corner rather than joining this column: the
     //    strip is a timeline of the whole level and the column reaches the middle of the screen,
     //    where a timeline sits on top of the thing it is a timeline OF. It takes no part in the

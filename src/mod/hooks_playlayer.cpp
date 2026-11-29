@@ -319,6 +319,13 @@ class $modify(PlayLayer) {
         return nullptr;
     }
 
+    static long long computeStartPosFrame(PlayLayer* pl, StartPosObject* sp) {
+        if (!pl || !sp) return -1;
+        const double sec = (double)pl->timeForPos(sp->getPosition(), 0, 0, false, 0);
+        if (!(sec >= 0.0) || !std::isfinite(sec)) return -1;
+        return (long long)std::llround(sec * 240.0);
+    }
+
     static bool applyPartialStartPos(PlayLayer* pl) {
         if (!pl || !g_started) return false;
         StartPosObject* tgt = g_cfg.partialRange ? resolvePartialStartPos(pl) : nullptr;
@@ -341,6 +348,14 @@ class $modify(PlayLayer) {
         }
     }
 
+    void startMusic() {
+        PlayLayer::startMusic();
+        if (this == PlayLayer::get() && g_started && !g_sessionOver
+            && !audio::g_resetHold && !itermap::seeking() && !audio::silent()) {
+            audio::noteStartMusicPos(this);
+        }
+    }
+
     // The layer leaves its scene (the slice swap, the next level of a suite, the way out of a level): the sprites that follow its objects stop their
     // actions while the objects are still there (stopFollowerActions, helpers_game.hpp). The action manager keeps such a sprite alive past the layer,
     // and the sprite's call on itself reads the freed object (2.2091, the two-player custom MK2, 2026-10-20).
@@ -349,6 +364,8 @@ class $modify(PlayLayer) {
             const int nf = stopFollowerActions(this);
             if (nf) writeResult("followers: " + std::to_string(nf) + " sprite(s) following the level's objects stopped as the layer left its scene");
         }
+        const int ng = stopGhostTrails(this);
+        if (ng) writeResult("ghosttrails: " + std::to_string(ng) + " ghost trail(s) stopped as the layer left its scene");
         PlayLayer::onExit();
         if (!g_started) endHeldAttempt(this, "the layer left its scene");   // the attempt the bot flew has ended with it (a slice swap runs this mid-session, g_started still set)
     }
@@ -408,7 +425,7 @@ class $modify(PlayLayer) {
         // bookkeeping at all. Letting it through runs a grouptrace rebuild, POI rebuild and
         // retry logging on every restore, turning a restore that should take 2ms into tens
         // of ms and mixing up the recordings too.
-        if (secsolve::g_active) {
+        if (secsolve::g_active || framecount::g_restoring) {
             { RngResetScope rngScope(this); PlayLayer::resetLevel(); }
             // The loop's next flight resets again straight after the search's last one.
             g_resetMarkLayer = this;
@@ -667,9 +684,63 @@ class $modify(PlayLayer) {
                 && !takeover::g_restoring)
                 windowguard::enforce("attempt", false, [](const std::string& s) { writeResult(s); });
             if (g_started && !g_sessionOver && !ckptRestore && !cpflight::g_starting
-                && !takeover::g_restoring)
+                && !takeover::g_restoring) {
                 applyPartialStartPos(this);
-            { RngResetScope rngScope(this); PlayLayer::resetLevel(); }
+                if (!g_cfg.dpSolve && g_cfg.partialRange && g_cfg.startPosIdx >= 0
+                    && m_startPosObject && g_cfg.levelId > 0) {
+                    const std::string rpath = uiSolutionPath(g_cfg.levelId, g_cfg.coinFiles, g_cfg.solveProfile);
+                    SolutionRange sr = readSolutionRange(rpath);
+                    if (sr.partial && sr.startFrame < 0) {
+                        const long long sf = computeStartPosFrame(this, m_startPosObject);
+                        if (sf >= 0) {
+                            sr.startFrame = sf;
+                            if (sr.startX <= 0.f) sr.startX = m_startPosObject->getPositionX();
+                            writeSolutionRange(rpath, sr);
+                        }
+                    }
+                }
+            }
+            // Clear end-animation / endzone-burn latches BEFORE PlayLayer::resetLevel() so a
+            // partial-range or endzone transition never re-enters GD's resetLevel with end state up.
+            if (!ckptRestore && !cpflight::g_starting && !takeover::g_restoring) {
+                m_levelEndAnimationStarted = false;
+                *(reinterpret_cast<uint8_t*>(this) + gdoff::kPlayLayerEndLatch) = 0;
+                g_endzoneBurn = false;
+                g_endzoneLockStart = {};
+                if (m_player1) m_player1->stopAllActions();
+                if (m_player2 && m_gameState.m_isDualMode) m_player2->stopAllActions();
+            }
+            const bool resetAudioSync = g_started && !g_sessionOver
+                && !ckptRestore && !cpflight::g_starting && !takeover::g_restoring
+                && g_attempt >= 2
+                && g_cfg.music != "mute" && g_cfg.music != "normal"
+                && !audio::silent() && !itermap::seeking();
+            {
+                struct ResetMusicHoldGuard {
+                    bool active;
+                    ~ResetMusicHoldGuard() { if (active) audio::g_resetHold = false; }
+                } resetMusicHold{resetAudioSync};
+                if (resetAudioSync) {
+                    audio::g_resetHold = true;
+                    if (auto* fe = FMODAudioEngine::sharedEngine()) fe->stopAllMusic(false);
+                }
+                RngResetScope rngScope(this);
+                PlayLayer::resetLevel();
+            }
+            if (resetAudioSync) audio::g_restartMusicAfterReset = true;
+            else if (g_started && !g_sessionOver && !ckptRestore && !cpflight::g_starting
+                     && !takeover::g_restoring && !itermap::seeking() && !audio::silent()) {
+                audio::noteStartMusicPos(this);
+            }
+            if (g_started && !g_sessionOver && !ckptRestore && !cpflight::g_starting
+                && !takeover::g_restoring) {
+                if (m_player1 && !m_player1->m_isDead) m_player1->setVisible(true);
+                if (m_player2 && !m_gameState.m_isDualMode) m_player2->setVisible(false);
+                if (!itermap::seeking() && framecount::isViewing()
+                    && framecount::g_file.summary.rangeStartTick > 36) {
+                    framecount::g_pendingStartSeek = true;
+                }
+            }
             g_resetMarkLayer = this;
             g_resetMarkPc = g_pcCalls;
             // The band's top that checkCollisions keeps from its last pass (layer+0x764,
@@ -847,8 +918,17 @@ class $modify(PlayLayer) {
             g_injecting = false;
         }
         // An attempt sequence's prelude attempts do not count against the cap: it is the clearing attempts' budget.
-        if (g_started && g_finishedAttempts >= g_cfg.maxAttempts + (int)g_prelude.size()) {
-            endSession("max_attempts");
+        if (g_started && !g_sessionOver
+            && g_finishedAttempts >= g_cfg.maxAttempts + (int)g_prelude.size()) {
+            const bool uiReplayLoop = g_uiSession && !g_cfg.quitWhenDone
+                                   && !g_serveMode && !takeover::armed()
+                                   && g_prelude.empty()
+                                   && (!g_cfg.dpSolve || g_dpShowSolution);
+            if (uiReplayLoop) {
+                g_cfg.maxAttempts = (int)g_finishedAttempts + 1;
+            } else {
+                endSession("max_attempts");
+            }
         }
     }
 
@@ -1139,12 +1219,21 @@ class $modify(PlayLayer) {
         // solution, nodeath=1 against nodeath=0: 18,867 spike calls against 13, and the trajectory
         // apart from t=3,078. So those paths do for the spike what GD does, and nothing more
         // (the anti-cheat pass). Not a death either way.
-        if (anticheat && (secsolve::g_noKill || swallowBody)) {
+        if (anticheat && (secsolve::g_noKill || framecount::g_noKill || swallowBody)) {
             if (!(m_player1 && m_player1->m_isLocked) && !m_playerDied) m_damageVerified = true;
+            return;
+        }
+        if (framecount::g_noKill) {
+            if (player == m_player1 || player == m_player2) framecount::g_died = true;
             return;
         }
         if (secsolve::g_noKill) {
             if (player == m_player1 || player == m_player2) secsolve::g_died = true;
+            return;
+        }
+        if (!anticheat && framecount::isBaseline() && (player == m_player1 || player == m_player2)) {
+            notify::show("Count aborted: saved replay died unexpectedly", NotificationIcon::Error, 4.f);
+            endSession("count_baseline_died");
             return;
         }
         if (secsolve::g_active) {
@@ -1318,6 +1407,28 @@ class $modify(PlayLayer) {
         // the session's clear, it filed the plan the search had started from -- which died short
         // of the end -- skipped the slice's flight on the level itself, and a harness counted it
         // as cleared.
+        if (g_started && !g_sessionOver && !m_isPlatformer
+            && g_dpShowSolution && g_cfg.partialRange && g_cfg.goalStopX > 0.f
+            && m_player1 && m_player1->getPositionX() < g_cfg.goalStopX - 2.f) {
+            writeResult("complete: refused - partial replay before goalStopX (x="
+                        + std::to_string((int)m_player1->getPositionX())
+                        + " goalStopX=" + std::to_string((int)g_cfg.goalStopX)
+                        + " tick=" + std::to_string(g_tick) + ")");
+            return;
+        }
+        if (g_started && !g_sessionOver && !m_isPlatformer && framecount::isProbing()) {
+            return;
+        }
+        if (g_started && !g_sessionOver && !m_isPlatformer && framecount::isBaseline()) {
+            framecount::onBaselineComplete(static_cast<int>(g_tick), this->getCurrentPercent());
+            this->m_levelEndAnimationStarted = false;
+            *(reinterpret_cast<uint8_t*>(this) + gdoff::kPlayLayerEndLatch) = 0;
+            g_cfg.fastloops = 0;
+            g_cfg.skipRender = false;
+            g_renderOff = false;
+            g_realtimeOverride = true;
+            return;
+        }
         if (g_started && !g_sessionOver && !m_isPlatformer
             && (secsolve::inFlight() || secsolve::g_active || !m_levelEndAnimationStarted)) {
             const bool during = secsolve::inFlight() || secsolve::g_active;
@@ -1625,25 +1736,25 @@ class $modify(PlayLayer) {
             // the name Replay mode looks for, so the next visit does not have to solve again.
             // Only here: a plan that has not cleared is not a solution, whatever else it is.
             if (g_cfg.dpSolve && !g_dpShowSolution && !g_cfg.inputs.empty()) {
-                char name[128];
-                snprintf(name, sizeof(name),
-                         g_cfg.coinFiles ? "%s/solution_lv%d_coins.txt"
-                                         : "%s/solution_lv%d_dp.txt",
-                         DATA_DIR, g_cfg.levelId);
+                const std::string name = uiSolutionPath(g_cfg.levelId, g_cfg.coinFiles, g_cfg.solveProfile);
                 if (writeInputsFile(name, g_cfg.inputs)) {
                     // ...and which version solved it, for the play menu (solvedWithPath).
                     writeSolvedWith(name, Mod::get()->getVersion().toVString());
                     SolutionRange sr;
                     sr.partial = g_cfg.partialRange;
                     sr.earlyExit = false;
+                    sr.active = sr.partial || sr.earlyExit;
                     sr.startIdx = g_cfg.startPosIdx;
                     sr.endIdx = g_uiGoalStopIdx;
-                    sr.startX = 0.f;
+                    StartPosObject* sp = sr.partial ? resolvePartialStartPos(this) : nullptr;
+                    sr.startX = sp ? sp->getPositionX() : 0.f;
                     sr.endX = g_cfg.goalStopX;
                     sr.stopPct = this->getCurrentPercent();
+                    sr.startFrame = computeStartPosFrame(this, sp);
                     writeSolutionRange(name, sr);
                     writeResult(std::string("dpsolve: solution saved -> ") + name);
-                    notify::show("gdsolver: solution saved", NotificationIcon::Success, 3.f);
+                    if (!dpsolve::wantsShow())
+                        notify::show("gdsolver: solution saved", NotificationIcon::Success, 3.f);
                 }
                 // ...and next to it, the map of where the rounds went (itermap.hpp), so the
                 // showing that follows -- and every later replay of this solution -- can draw

@@ -43,6 +43,24 @@ inline void resolveDataDir() {
     log::info("gdsolver: data root = {}", DATA_DIR);
 }
 
+// Training profiles (Solve & Replay presets): shared here so path helpers in config/itermap/session
+// can resolve per-preset files without circular includes.
+inline const char* uiProfileFileTag(int p) {
+    switch (p) {
+        case 1: return "_min_clicks";
+        case 2: return "_max_clicks";
+        case 3: return "_human";
+        case 4: return "_centerline";
+        case 5: return "_close_call";
+        default: return ""; // PROFILE_NORMAL preserves legacy solution_lvN_* names
+    }
+}
+
+inline std::string uiSolutionPath(int levelId, bool coins, int profile = 0) {
+    return std::string(DATA_DIR) + "/solution_lv" + std::to_string(levelId)
+           + uiProfileFileTag(profile) + (coins ? "_coins.txt" : "_dp.txt");
+}
+
 // Label for the window title (keeps a human's GD and a worker from being mixed up). Built from
 // the worker ID in the data root (.../worker-90/...); anything else is "local"
 inline std::string workerTag() {

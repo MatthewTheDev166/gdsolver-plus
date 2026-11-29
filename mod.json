@@ -17,6 +17,11 @@
 		"info": "Report problems on the GitHub issue tracker.",
 		"url": "https://github.com/gdsolver/gdsolver/issues"
 	},
+	"resources": {
+		"files": [
+			"resources/ding.wav"
+		]
+	},
 	"settings": {
 		"play-menu": {
 			"type": "bool",

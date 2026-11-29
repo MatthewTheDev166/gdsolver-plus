@@ -14,7 +14,9 @@
 #include <Geode/modify/EventLinkTrigger.hpp>
 #include <Geode/modify/ArtTriggerGameObject.hpp>
 #include <Geode/modify/CameraTriggerGameObject.hpp>
+#include <Geode/modify/GhostTrailEffect.hpp>
 #include <fstream>
+#include <unordered_set>
 
 using namespace p1;
 
@@ -282,8 +284,35 @@ static void postColRow(PlayerObject* p, GJBaseGameLayer* l, float dt, bool betwe
       << (int)b[gdoff::kPlayerAccelerating] << ',' << *reinterpret_cast<const float*>(b + gdoff::kPlayerSlopeVelocity) << '\n';
     f.flush();
 }
+static std::unordered_set<const GhostTrailEffect*> g_liveGhostTrails;
+static std::unordered_set<const PlayerObject*> g_ghostPlayers;
+
 class $modify(PlayerObject) {
     GDSOLVER_HOOK_GUARD()
+    void destructor() {
+        if (auto* gt = this->m_ghostTrail) {
+            if (g_liveGhostTrails.find(gt) != g_liveGhostTrails.end()) {
+                gt->m_delegate = nullptr;
+                gt->unscheduleAllSelectors();
+                gt->stopAllActions();
+                gt->m_iconSprite = nullptr;
+                gt->m_playerObject = nullptr;
+                g_liveGhostTrails.erase(gt);
+            }
+            this->m_ghostTrail = nullptr;
+        }
+        g_ghostPlayers.erase(this);
+        PlayerObject::~PlayerObject();
+    }
+    void toggleGhostEffect(GhostType type) {
+        PlayerObject::toggleGhostEffect(type);
+        if (this->m_ghostTrail) {
+            g_ghostPlayers.insert(this);
+            g_liveGhostTrails.insert(this->m_ghostTrail);
+        } else {
+            g_ghostPlayers.erase(this);
+        }
+    }
     // Death visual effects are not created during fast mode (cfg `deathfx=1` restores the old
     // behaviour). The reason is recorded at the declaration of g_deathFx
     void playDeathEffect() {
@@ -1188,6 +1217,35 @@ class $modify(PlayerObject) {
     void resetTouchedRings(bool removeAll) {
         BtScope bt(this, 5, removeAll ? 1 : 0);
         PlayerObject::resetTouchedRings(removeAll);
+    }
+};
+
+class $modify(GhostTrailHook, GhostTrailEffect) {
+    GDSOLVER_HOOK_GUARD()
+    void destructor() {
+        this->unscheduleAllSelectors();
+        this->stopAllActions();
+        g_liveGhostTrails.erase(this);
+        GhostTrailEffect::~GhostTrailEffect();
+    }
+    void trailSnapshot(float dt) {
+        if (botDriving() && !g_deathFx && renderSuppressed()) return;
+        if (!this->m_iconSprite || !this->isRunning()) {
+            this->unscheduleAllSelectors();
+            return;
+        }
+        if (this->m_playerObject) {
+            if (g_ghostPlayers.find(this->m_playerObject) == g_ghostPlayers.end()
+                || this->m_playerObject->m_ghostTrail != this
+                || this->m_playerObject->m_iconSprite != this->m_iconSprite) {
+                this->unscheduleAllSelectors();
+                this->stopAllActions();
+                this->m_iconSprite = nullptr;
+                this->m_playerObject = nullptr;
+                return;
+            }
+        }
+        GhostTrailEffect::trailSnapshot(dt);
     }
 };
 

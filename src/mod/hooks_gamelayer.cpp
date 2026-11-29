@@ -1597,6 +1597,22 @@ class $modify(GJBaseGameLayer) {
                 return;
             }
         }
+        // Frame-Window Counter (Mode::CountingProbe): run one ~25 ms batch of shifted probes per frame.
+        if (framecount::isProbing() && !g_sessionOver) {
+            if (auto* pl = PlayLayer::get(); pl && static_cast<GJBaseGameLayer*>(pl) == this) {
+                runFrameCountSlice(pl);
+                return;
+            }
+        }
+        // Auto-seek Replay Count forward to Start SP when the underlying solution began earlier.
+        if (g_started && !g_sessionOver && framecount::isViewing() && framecount::g_pendingStartSeek
+            && !itermap::seeking() && g_tick >= 1 && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
+            framecount::g_pendingStartSeek = false;
+            const long long target = std::max<long long>(0, framecount::g_file.summary.rangeStartTick - 36);
+            if (target > g_tick) {
+                itermap::seekToTick(target);
+            }
+        }
         // Consume a render-resume request at the frame boundary: reset the level and
         // rebuild the render state with it. The order -- reset first, then resume
         // rendering -- is the point; in the reverse order the first updateVisibility after
@@ -1841,7 +1857,8 @@ class $modify(GJBaseGameLayer) {
         profsample::frame(g_started && !g_sessionOver);   // cfg profsample (off)
         syncSectionHooks();                               // cfg sectionhooklazy (off)
         syncActWatchHook();                               // cfg objwatch (print only)
-        const bool lockedNow = g_started && !g_sessionOver && m_player1
+        const bool lockedNow = g_started && !g_sessionOver && g_cfg.dpSolve && !g_dpShowSolution
+                   && g_tick > 10 && m_player1
                    && m_player1->m_isLocked && m_player1->getPositionX() > 500.f;
         const auto nowLock = std::chrono::steady_clock::now();
         if (!lockedNow) g_endzoneLockStart = {};
@@ -1952,6 +1969,7 @@ class $modify(GJBaseGameLayer) {
                 // right here, so the next frames run at 1 tick/frame (lockedNow
                 // above) and wall time reaches the scheduler. Without this the
                 // whole pin-to-stillness window fits inside ONE batch.
+                if (dpsolve::g_showRequest) break;
                 if (m_player1 && m_player1->m_isLocked
                     && m_player1->getPositionX() > 500.f) break;
                 // Serve mode: once the one supplied attempt is over, stop inside this loop.
@@ -1984,6 +2002,13 @@ class $modify(GJBaseGameLayer) {
                 ++g_lastBatchCalls;
                 cpAfterUpdate();   // cfg cpflight: between two update calls, where a restore lands
                 takeoverAfterUpdate();
+                // Stop pumping ticks immediately when a clear/swap/pause/head-flight triggers mid-batch
+                // so ticks never bleed past a partial goalStopX cutoff or slice transition.
+                if (g_sessionOver || dpsolve::g_showRequest || framecount::isProbing()
+                    || (g_paused && !itermap::seeking())
+                    || cpflight::g_headPending || (g_serveMode && g_serveWait))
+                    break;
+                if (auto* pl = PlayLayer::get(); pl && pl->m_hasCompletedLevel) break;
                 // A recording pass (nothing can die in it) whose player has left the board on the wrong side ends at the next frame boundary
                 // (dpsolve::poll, "fell off the board"): stop the batch here instead of running the rest of it. lv22's bootstrap pass crossed
                 // x=0 at t=18,080 and was stopped at t=21,594 -- two batches late -- for a recording that is discarded either way.
@@ -2101,6 +2126,10 @@ class $modify(GJBaseGameLayer) {
                     break;
                 }
             }
+        }
+        if (g_started && !g_sessionOver && framecount::isViewing() && !itermap::seeking()
+            && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
+            framecount::onReplayTick(static_cast<int>(g_tick));
         }
         // Post-session heartbeat. "Freezes after replay" cannot be told from a hang, so
         // leave numbers on whether updates are running / whether rendering is being
@@ -2500,7 +2529,8 @@ class $modify(GJBaseGameLayer) {
         if ((cpflight::g_inTake && event == GJGameEvent::Checkpoint)
             || (cpflight::g_starting && event == GJGameEvent::CheckpointRespawn)
             || (takeover::g_restoring && event == GJGameEvent::CheckpointRespawn)
-            || (seekcp::g_restoring && event == GJGameEvent::CheckpointRespawn)) {
+            || (seekcp::g_restoring && event == GJGameEvent::CheckpointRespawn)
+            || (framecount::g_restoring && event == GJGameEvent::CheckpointRespawn)) {
             ++cpflight::g_eventsDropped;
             return;
         }
@@ -2614,6 +2644,9 @@ class $modify(GJBaseGameLayer) {
         }
         if (cpflight::g_next >= 0 && g_tick >= cpflight::g_next)
             if (auto* pl = PlayLayer::get(); pl && static_cast<GJBaseGameLayer*>(pl) == this) cpTake(pl);
+        if (framecount::isBaseline())
+            if (auto* pl = PlayLayer::get(); pl && static_cast<GJBaseGameLayer*>(pl) == this)
+                frameCountCaptureBaselineCp(pl);
         seekCpAfterUpdate();
         cpflight::nodeWatch(this, g_tick, nullptr);
         // the probe's control at the boundary where the probe's checkpoint was taken: its carry state,
@@ -3250,6 +3283,330 @@ class $modify(GJBaseGameLayer) {
                  r->tick, target, ms);
         writeResult(b);
         return true;
+    }
+
+    void frameCountCaptureBaselineCp(PlayLayer* pl) {
+        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || !m_player1) return;
+        if (pl->m_isPracticeMode || pl->m_playerDied || m_player1->m_isDead || m_player1->m_isLocked) return;
+        constexpr long long kCpStep = 96;
+        if (!framecount::g_cps.empty() && g_tick < framecount::g_cps.back()->tick + kCpStep) return;
+        auto r = std::make_shared<cpflight::Rec>();
+        r->tick = g_tick;
+        cpCaptureState(pl, *r);
+        if (cpMark(pl, *r)) {
+            framecount::g_cps.push_back(std::move(r));
+        }
+    }
+
+    void runFrameCountSlice(PlayLayer* pl) {
+        using namespace framecount;
+        if (!pl || !m_player1) return;
+
+        auto finishCounting = [&]() {
+            g_probingStep = false;
+            g_noKill = false;
+            if (g_earlyAbort) {
+                g_file.clicks.resize(std::min(g_curClick, g_file.clicks.size()));
+                g_file.summary.earlyExit = true;
+                g_file.summary.stopTick = g_file.clicks.empty()
+                    ? std::max(0, g_file.summary.rangeStartTick)
+                    : g_file.clicks.back().pressTick;
+                g_file.summary.stopX = g_file.clicks.empty()
+                    ? std::max(0.f, g_file.summary.rangeStartX)
+                    : g_file.clicks.back().x;
+                g_file.summary.stopPct = (solver::g_levelMaxX > 1.f)
+                    ? std::clamp(100.f * g_file.summary.stopX / solver::g_levelMaxX, 0.f, 99.9f)
+                    : g_stopPct;
+                g_cutoffTick = g_file.summary.stopTick + 12;
+                g_cutoffX = g_file.summary.stopX;
+            } else {
+                g_file.summary.earlyExit = false;
+                if (g_file.summary.rangeEndTick > 0) {
+                    g_cutoffTick = g_file.summary.rangeEndTick;
+                    g_cutoffX = g_file.summary.rangeEndX;
+                } else {
+                    g_cutoffTick = -1;
+                    g_cutoffX = -1.f;
+                }
+            }
+            g_pendingStartSeek = (g_file.summary.rangeStartTick > 36);
+            recomputeSummary(g_file, g_maxHudWin);
+            writeCountFile(g_solPath, g_file);
+            releaseCheckpoints();
+            g_mode = Mode::Viewing;
+            preloadDing();
+            g_earlyAbort = false;
+            g_lastDingTick = -1;
+            g_lastDingClickIdx = -1;
+            g_drawnForCount = static_cast<size_t>(-1);
+            g_drawnForLayer = nullptr;
+            g_cfg.fastdt = 0.f;
+            g_cfg.fastloops = 0;
+            g_cfg.skipRender = false;
+            g_renderOff = false;
+            g_realtimeOverride = true;
+            ++g_cfg.maxAttempts;
+            secStepBegin(pl);
+            if (g_file.clicks.empty() && g_rangeStartX > 0.f && g_rangeStartTick < 0) {
+                notify::show("Count range was not reached (0 clicks)", NotificationIcon::Warning, 4.f);
+            } else {
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "%s: Hardness %d/10 (%.2f sigma/s)",
+                              g_file.summary.earlyExit ? "Partial count saved" : "Count complete",
+                              g_file.summary.hardness, g_file.summary.precisionSigma);
+                notify::show(msg, NotificationIcon::Success, 3.5f);
+            }
+            pl->resetLevel();
+        };
+
+        auto finishClick = [&](ClickWindow& cw) {
+            cw.earlyOk = g_curEarlyOk;
+            cw.lateOk = g_curLateOk;
+            cw.window = 1 + g_curEarlyOk + g_curLateOk;
+            if (cw.window >= 1 && cw.window <= g_maxHudWin) {
+                cw.progPrecision = computePrecisionSigma(g_file.clicks, g_curClick + 1, g_maxHudWin,
+                                                         g_file.summary.rangeStartTick);
+            } else if (g_curClick > 0) {
+                cw.progPrecision = g_file.clicks[g_curClick - 1].progPrecision;
+            }
+            ++g_curClick;
+            ++g_probeDoneClicks;
+            g_probeDir = -1;
+            g_probeDelta = 0;
+            g_curEarlyOk = 0;
+            g_curLateOk = 0;
+            g_curCpIdx = -2;
+        };
+
+        auto restoreAndSimulate = [&](const cpflight::Rec* cp, int restoreTick, int origTick,
+                                      int shiftedTick, bool isRelease, int relTick, int horizon,
+                                      bool recovery) -> int {
+            g_recoveryMode = recovery;
+            g_probeInputs.clear();
+            const int delta = shiftedTick - origTick;
+            const bool moveRel = !isRelease && relTick > origTick && (relTick - origTick <= 8);
+            const int shiftedRel = moveRel ? std::clamp(relTick + delta, shiftedTick + 1, horizon) : relTick;
+            bool didMain = false;
+            bool didRel = !moveRel;
+            for (const auto& cmd : g_cfg.inputs) {
+                if (cmd.p2) continue;
+                InputCmd copy = cmd;
+                if (!didMain && cmd.step == origTick && cmd.down == !isRelease) {
+                    copy.step = shiftedTick;
+                    didMain = true;
+                } else if (!didRel && cmd.step == relTick && !cmd.down) {
+                    copy.step = shiftedRel;
+                    didRel = true;
+                }
+                if (copy.step >= restoreTick && copy.step <= horizon + 16) {
+                    g_probeInputs.push_back(copy);
+                }
+            }
+            std::stable_sort(g_probeInputs.begin(), g_probeInputs.end(),
+                             [](const InputCmd& a, const InputCmd& b) { return a.step < b.step; });
+
+            secStepBegin(pl);
+            if (cp) {
+                clearCheckpointsUnsectioned(pl);
+                pl->storeCheckpoint(cp->cp);
+                g_restoring = true;
+                g_restorePending = true;
+                pl->resetLevel();
+                g_restorePending = false;
+                g_restoring = false;
+                cpRestoreState(pl, *cp, false);
+                g_tick = cp->tick;
+                g_recoveryCurDown = cp->held ? 1 : 0;
+            } else {
+                g_restoring = true;
+                g_restorePending = true;
+                pl->resetLevel();
+                g_restorePending = false;
+                g_restoring = false;
+                g_tick = 0;
+                g_recoveryCurDown = 0;
+            }
+            g_recoveryLastTapTick = -100;
+
+            g_noKill = true;
+            g_died = false;
+            g_probingStep = true;
+            g_probeCursor = 0;
+            g_probePath.clear();
+            const int pastClickTick = std::max(shiftedTick, relTick);
+            while (g_tick < horizon && !g_died && !pl->m_levelEndAnimationStarted) {
+                secStepBegin(pl);
+                GJBaseGameLayer::update(1.f / 240.f);
+                if (m_player1) {
+                    const float px = m_player1->getPositionX();
+                    const float py = m_player1->getPositionY();
+                    if (g_tick % 4 == 0 || g_died || g_tick >= horizon) {
+                        g_probePath.emplace_back(px, py);
+                    }
+                    // Early settle exit when discrete or flight trajectory converges safely back to baseline
+                    if (!g_died && g_tick >= pastClickTick + 12
+                        && static_cast<size_t>(g_tick) < g_baselineSamples.size()) {
+                        const auto& bs = g_baselineSamples[static_cast<size_t>(g_tick)];
+                        const uint8_t curM = playerModeCode(m_player1);
+                        if (!isFlightMode(curM)) {
+                            if (m_player1->m_isOnGround && bs.onGround && std::abs(py - bs.y) < 1.5f) {
+                                break;
+                            }
+                        } else if (recovery && g_tick > std::max(shiftedTick + 8, pastClickTick + 12)) {
+                            if (curM == bs.mode && std::abs(py - bs.y) < 2.0f
+                                && std::abs(static_cast<float>(m_player1->m_yVelocity) - bs.vy) < 0.45f) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            const int endTick = static_cast<int>(g_tick);
+            if (m_player1) {
+                g_probeBoxX = m_player1->getPositionX();
+                g_probeBoxY = m_player1->getPositionY();
+                g_probeHasBox = true;
+            } else {
+                g_probeHasBox = false;
+            }
+            g_probeBoxOk = !g_died;
+            g_probingStep = false;
+            g_noKill = false;
+            g_recoveryMode = false;
+            return endTick;
+        };
+
+        if (g_earlyAbort || g_curClick >= g_file.clicks.size()) {
+            finishCounting();
+            return;
+        }
+
+        const auto sliceT0 = std::chrono::steady_clock::now();
+        constexpr double kSliceBudgetMs = 25.0;
+
+        while (!g_earlyAbort && g_curClick < g_file.clicks.size()) {
+            const double elapsedMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - sliceT0).count();
+            if (elapsedMs >= kSliceBudgetMs && !g_probePath.empty()) break;
+
+            ClickWindow& cw = g_file.clicks[g_curClick];
+            if (g_probeDelta == 0) {
+                g_probeDir = -1;
+                g_probeDelta = 1;
+                g_curEarlyOk = 0;
+                g_curLateOk = 0;
+                // Find & sanity-check a checkpoint that survives at delta == 0.
+                const int needBefore = std::max(0, cw.pressTick - g_maxProbe - 2);
+                int candidate = -1;
+                for (int idx = static_cast<int>(g_cps.size()) - 1; idx >= 0; --idx) {
+                    if (g_cps[idx] && g_cps[idx]->cp && g_cps[idx]->tick <= needBefore) {
+                        const int sanHor = std::min(g_baselineEndTick, cw.pressTick + 120);
+                        restoreAndSimulate(g_cps[idx].get(), static_cast<int>(g_cps[idx]->tick),
+                                           cw.pressTick, cw.pressTick, cw.isRelease, cw.releaseTick,
+                                           sanHor, false);
+                        if (!g_died) {
+                            candidate = idx;
+                            break;
+                        }
+                    }
+                }
+                g_curCpIdx = candidate;
+            }
+
+            int shiftedTick = cw.pressTick;
+            bool skipThis = false;
+            if (g_probeDir < 0) {
+                shiftedTick = cw.pressTick - g_probeDelta;
+                const int minTick = std::max(0, cw.prevBoundTick);
+                if (g_probeDelta > g_maxProbe || shiftedTick < minTick) {
+                    g_probeDir = +1;
+                    g_probeDelta = 1;
+                    skipThis = true;
+                }
+            } else {
+                shiftedTick = cw.pressTick + g_probeDelta;
+                const int nextBound = std::min(cw.nextPressTick - 1, g_baselineEndTick - 1);
+                const bool longHold = !cw.isRelease && (cw.releaseTick - cw.pressTick > 8);
+                const int maxTick = longHold ? std::min(nextBound, cw.releaseTick - 1) : nextBound;
+                if (g_probeDelta > g_maxProbe || shiftedTick > maxTick) {
+                    finishClick(cw);
+                    skipThis = true;
+                }
+            }
+            if (skipThis) continue;
+
+            const cpflight::Rec* chosenCp = (g_curCpIdx >= 0 && g_curCpIdx < static_cast<int>(g_cps.size()))
+                ? g_cps[g_curCpIdx].get() : nullptr;
+            const int restoreTick = chosenCp ? static_cast<int>(chosenCp->tick) : 0;
+            const int horizon = std::min(g_baselineEndTick, std::max(cw.pressTick + 240, cw.nextPressTick + 90));
+
+            // Tier 1: direct open-loop probe
+            const int tier1End = restoreAndSimulate(chosenCp, restoreTick, cw.pressTick, shiftedTick,
+                                                    cw.isRelease, cw.releaseTick, horizon, false);
+
+            // Tier 2: closed-loop flight recovery when Tier 1 died from post-click drift in flight mode
+            if (g_died && tier1End > std::min(cw.pressTick, shiftedTick)) {
+                const uint8_t origMode = (static_cast<size_t>(cw.pressTick) < g_baselineSamples.size())
+                    ? g_baselineSamples[cw.pressTick].mode : 0;
+                const uint8_t deathMode = m_player1 ? playerModeCode(m_player1) : origMode;
+                if (isFlightMode(origMode) || isFlightMode(deathMode)) {
+                    const int origTick = cw.pressTick;
+                    if (!cw.isRelease) {
+                        if (shiftedTick < origTick) {
+                            g_recLock1Start = shiftedTick;
+                            g_recLock1End = std::max(shiftedTick + 2, origTick);
+                            g_recLock1Down = true;
+                            g_recLock2End = -1;
+                        } else {
+                            g_recLock1Start = origTick;
+                            g_recLock1End = shiftedTick - 1;
+                            g_recLock1Down = false;
+                            g_recLock2Start = shiftedTick;
+                            g_recLock2End = shiftedTick + 2;
+                            g_recLock2Down = true;
+                        }
+                    } else {
+                        if (shiftedTick < origTick) {
+                            g_recLock1Start = shiftedTick;
+                            g_recLock1End = std::max(shiftedTick + 2, origTick);
+                            g_recLock1Down = false;
+                            g_recLock2End = -1;
+                        } else {
+                            g_recLock1Start = origTick;
+                            g_recLock1End = shiftedTick - 1;
+                            g_recLock1Down = true;
+                            g_recLock2Start = shiftedTick;
+                            g_recLock2End = shiftedTick + 2;
+                            g_recLock2Down = false;
+                        }
+                    }
+                    const int recHor = std::min(g_baselineEndTick, std::max(origTick + 240, cw.releaseTick + 120));
+                    restoreAndSimulate(chosenCp, restoreTick, cw.pressTick, shiftedTick,
+                                       cw.isRelease, cw.releaseTick, recHor, true);
+                }
+            }
+
+            if (!g_died) {
+                if (g_probeDir < 0) {
+                    g_curEarlyOk = g_probeDelta;
+                    ++g_probeDelta;
+                } else {
+                    g_curLateOk = g_probeDelta;
+                    ++g_probeDelta;
+                }
+            } else {
+                if (g_probeDir < 0) {
+                    g_probeDir = +1;
+                    g_probeDelta = 1;
+                } else {
+                    finishClick(cw);
+                }
+            }
+        }
+
+        if (g_earlyAbort || g_curClick >= g_file.clicks.size()) {
+            finishCounting();
+        }
     }
 
     // A checkpoint of the loop's flight at the tick just run, with what it does not carry, as the
@@ -6886,6 +7243,13 @@ class $modify(GJBaseGameLayer) {
                 g_injecting = false;
                 secsolve::g_held = secsolve::g_feed;
             }
+        } else if (framecount::g_probingStep
+                   && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
+            if (framecount::g_recoveryMode) {
+                framecount::feedRecoveryInput(this, m_player1, static_cast<int>(g_tick));
+            } else {
+                framecount::feedProbeInputs(this, static_cast<int>(g_tick));
+            }
         // Only the active PlayLayer is fed, as only it advances g_tick (below). A level swapped
         // in (level_slice.hpp) is built and reset while the layer it replaces still runs the rest
         // of its frame, and those updates took the carried plan's inputs up to g_tick from the
@@ -6964,6 +7328,9 @@ class $modify(GJBaseGameLayer) {
         // the first update after the restore already carries dt=0.004167. So
         // whatever the freeze does, processCommands does not see it, no ticks
         // are spent on it, and the two-tick gap has another cause.
+        if (framecount::isBaseline() && m_player1) {
+            framecount::recordBaselineTick(static_cast<int>(g_tick), m_player1);
+        }
         ++g_tick;
         // cfg `robodbg=t0,t1`: one line per substep in a tick range, printed by
         // BOTH the plain replay and the section search because both come
@@ -7575,7 +7942,8 @@ class $modify(GJBaseGameLayer) {
             // the pin and the 3,000-tick stillness both happen INSIDE one batch
             // and a boundary-only clock never sees the lock at all (measured:
             // the first build of this fix changed nothing on lv11).
-            if (m_player1->m_isLocked && m_player1->getPositionX() > 500.f
+            if (g_cfg.dpSolve && !g_dpShowSolution && g_tick > 10
+                && m_player1->m_isLocked && m_player1->getPositionX() > 500.f
                 && g_endzoneLockStart.time_since_epoch().count() == 0)
                 g_endzoneLockStart = std::chrono::steady_clock::now();
             const double lockWall =
@@ -7683,21 +8051,31 @@ class $modify(GJBaseGameLayer) {
             }
             s_prev = st;
         }
-        // Partial range end cutoff: Finish at a selected StartPos (g_cfg.goalStopX > 0).
-        // During Solve verification, passing goalStopX completes the run cleanly; during
+        // Partial range end cutoff: Finish at a selected StartPos (g_cfg.goalStopX > 0 or Count Finish SP).
+        // During Solve verification / Count baseline, passing the cutoff completes the run cleanly; during
         // Replay (or the Solve showing pass), passing it kills the player right at the spot.
+        const float activeGoalStopX = (framecount::isBaseline() && framecount::g_rangeEndX > 0.f)
+            ? ((g_cfg.partialRange && g_cfg.goalStopX > 0.f) ? std::min(g_cfg.goalStopX, framecount::g_rangeEndX) : framecount::g_rangeEndX)
+            : ((g_cfg.partialRange && g_cfg.goalStopX > 0.f) ? g_cfg.goalStopX : -1.f);
         if (g_started && !g_sessionOver && !secsolve::g_active && !secsolve::inFlight()
-            && g_cfg.partialRange && g_cfg.goalStopX > 0.f && m_player1 && !m_player1->m_isDead
-            && g_tick > 2 && m_player1->getPositionX() >= g_cfg.goalStopX) {
+            && activeGoalStopX > 0.f && m_player1 && !m_player1->m_isDead
+            && g_tick > 2 && m_player1->getPositionX() >= activeGoalStopX) {
             if (auto* pl = PlayLayer::get(); pl && !pl->m_hasCompletedLevel) {
-                if (g_cfg.dpSolve && !g_dpShowSolution) {
+                if ((g_cfg.dpSolve && !g_dpShowSolution) || framecount::isBaseline()) {
                     if (!pl->m_levelEndAnimationStarted) {
                         pl->m_levelEndAnimationStarted = true;
                         pl->levelComplete();
                     }
-                } else {
+                } else if (!dpsolve::g_showRequest && !pl->m_levelEndAnimationStarted) {
                     pl->destroyPlayer(m_player1, m_player1);
                 }
+            }
+        }
+        if (g_started && !g_sessionOver && framecount::isViewing()
+            && framecount::g_cutoffTick > 0 && g_tick >= framecount::g_cutoffTick
+            && m_player1 && !m_player1->m_isDead) {
+            if (auto* pl = PlayLayer::get(); pl && !pl->m_levelEndAnimationStarted) {
+                pl->destroyPlayer(m_player1, m_player1);
             }
         }
         // Our own coin pickup test: a coordinate hit within a conservative radius counts

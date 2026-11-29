@@ -103,9 +103,11 @@ inline bool exportGdr2(const std::filesystem::path& exportDir,
                        const std::vector<p1::InputCmd>& plan,
                        std::string& outFilename,
                        std::string& outError,
-                       int frameOffset = 0,
+                       long long frameOffset = 0,
                        bool withCoins = false,
-                       int totalTicks = 0) {
+                       int totalTicks = 0,
+                       const std::string& profileName = "Normal",
+                       const std::string& spSuffix = "") {
     if (plan.empty()) {
         outError = "Plan has no inputs";
         return false;
@@ -115,7 +117,13 @@ inline bool exportGdr2(const std::filesystem::path& exportDir,
     if (safeName.empty()) {
         safeName = "level_" + std::to_string(levelId);
     }
-    outFilename = safeName + (withCoins ? "-coins-macro.gdr2" : "-macro.gdr2");
+    std::string safePreset = sanitizeFilename(profileName);
+    if (safePreset.empty()) safePreset = "Normal";
+
+    outFilename = safeName + "-" + safePreset;
+    if (withCoins) outFilename += "-coins";
+    if (!spSuffix.empty()) outFilename += spSuffix;
+    outFilename += ".gdr2";
 
     std::error_code ec;
     std::filesystem::create_directories(exportDir, ec);
@@ -150,8 +158,10 @@ inline bool exportGdr2(const std::filesystem::path& exportDir,
     uint64_t maxFrame = 0;
     for (const auto& cmd : sortedPlan) {
         // frameOffset shifts every input by whole frames, for a player that counts frames differently
-        // from the mod (the mod applies step N just before physics step N, counting from 0).
-        uint64_t frame = static_cast<uint64_t>(std::max(0, cmd.step + frameOffset));
+        // from the mod (the mod applies step N just before physics step N, counting from 0), or to
+        // place a StartPos replay at its level-timeline frame.
+        const long long shifted = static_cast<long long>(cmd.step) + frameOffset;
+        uint64_t frame = static_cast<uint64_t>(std::max(0LL, shifted));
         if (frame > maxFrame) maxFrame = frame;
         replay.inputs.emplace_back(frame, static_cast<uint8_t>(1) /* Jump */, cmd.p2, cmd.down);
     }

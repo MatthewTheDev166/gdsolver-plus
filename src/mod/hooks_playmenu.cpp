@@ -138,12 +138,8 @@ inline bool isRandomObject(std::string_view obj, std::string_view id) {
     return false;
 }
 
-inline LevelFacts readLevel(GJGameLevel* level, bool mainLevel) {
-    LevelFacts f;
-    f.official = level->m_levelType == GJLevelType::Main;
-    // The main-level wheel builds its levels without their string (LevelSelectLayer::init asks
-    // getMainLevel for none); LevelPage::playStep3 fetches it from LocalLevelManager just before
-    // the level starts, and so does this.
+inline std::string decompressLevelString(GJGameLevel* level, bool mainLevel) {
+    if (!level) return {};
     std::string s = mainLevel
         ? std::string(LocalLevelManager::sharedState()->getMainLevelString(
               level->m_levelID.value()))
@@ -154,7 +150,90 @@ inline LevelFacts readLevel(GJGameLevel* level, bool mainLevel) {
     const size_t b = s.find_first_not_of(" \t\r\n");
     const size_t e = s.find_last_not_of(" \t\r\n");
     s = (b == std::string::npos) ? std::string() : s.substr(b, e - b + 1);
-    s = gdcompat::rawLevelString(std::move(s));    // the stored, compressed form: gzip ("H4sI") or zlib ("eJ", a level made before 2.0)
+    return gdcompat::rawLevelString(std::move(s));    // the stored, compressed form: gzip ("H4sI") or zlib ("eJ", a level made before 2.0)
+}
+
+// Fallback for already-saved StartPos solutions whose .range lacks a PlayLayer::timeForPos-sampled
+// startFrame: integrate GD's level speed timeline from x=0 to StartPos #startIdx.
+inline long long estimateStartPosFrame(GJGameLevel* level, bool mainLevel, int startIdx) {
+    if (startIdx < 0) return 0;
+    const std::string s = decompressLevelString(level, mainLevel);
+    if (s.empty() || s.find(';') == std::string::npos) return 0;
+    const std::string_view all(s);
+    const size_t head = all.find(';');
+    const auto speedPxPerSecForId = [](int id) -> double {
+        switch (id) {
+            case 200: return 251.16;
+            case 201: return 311.58;
+            case 202: return 387.42;
+            case 203: return 468.00;
+            case 1334: return 576.00;
+            default: return 311.58;
+        }
+    };
+    static constexpr int kStartSpeed[] = {201, 200, 202, 203, 1334};
+    int kA4 = 0;
+    if (const auto sA4 = valueOf(all.substr(0, head), "kA4"); !sA4.empty()) {
+        kA4 = std::atoi(std::string(sA4).c_str());
+    }
+    const double initSpeed = speedPxPerSecForId((kA4 >= 0 && kA4 < 5) ? kStartSpeed[kA4] : 201);
+
+    std::vector<float> spXs;
+    struct SpPortal { float x; double speed; bool checked; };
+    std::vector<SpPortal> portals;
+    bool anyChecked = false;
+    for (size_t pos = head; pos != std::string_view::npos;) {
+        const size_t end = all.find(';', pos + 1);
+        const auto obj = all.substr(pos + 1, end == std::string_view::npos
+                                                 ? std::string_view::npos : end - pos - 1);
+        const auto id = valueOf(obj, "1");
+        const auto xs = valueOf(obj, "2");
+        if (!xs.empty()) {
+            char* ep = nullptr;
+            const float x = std::strtof(std::string(xs).c_str(), &ep);
+            if (ep != nullptr && ep != xs.data() && std::isfinite(x)) {
+                if (id == "31") {
+                    spXs.push_back(x);
+                } else if (id == "200" || id == "201" || id == "202" || id == "203" || id == "1334") {
+                    const int pid = std::atoi(std::string(id).c_str());
+                    const bool chk = (valueOf(obj, "13") == "1");
+                    if (chk) anyChecked = true;
+                    portals.push_back({x, speedPxPerSecForId(pid), chk});
+                }
+            }
+        }
+        pos = end;
+    }
+    std::sort(spXs.begin(), spXs.end());
+    if (startIdx >= (int)spXs.size()) return 0;
+    const float targetX = spXs[(size_t)startIdx];
+    if (targetX <= 0.f) return 0;
+    std::sort(portals.begin(), portals.end(), [](const SpPortal& a, const SpPortal& b) {
+        return a.x < b.x;
+    });
+    double t = 0.0;
+    double curX = 0.0;
+    double curSpeed = initSpeed;
+    for (const auto& p : portals) {
+        if (anyChecked && !p.checked) continue;
+        if (p.x > targetX) break;
+        if (p.x > curX) {
+            t += ((double)p.x - curX) / curSpeed;
+            curX = (double)p.x;
+        }
+        curSpeed = p.speed;
+    }
+    if ((double)targetX > curX) t += ((double)targetX - curX) / curSpeed;
+    return std::max(0LL, (long long)std::llround(t * 240.0));
+}
+
+inline LevelFacts readLevel(GJGameLevel* level, bool mainLevel) {
+    LevelFacts f;
+    f.official = level->m_levelType == GJLevelType::Main;
+    // The main-level wheel builds its levels without their string (LevelSelectLayer::init asks
+    // getMainLevel for none); LevelPage::playStep3 fetches it from LocalLevelManager just before
+    // the level starts, and so does this.
+    std::string s = decompressLevelString(level, mainLevel);
     if (s.empty() || s.find(';') == std::string::npos) {
         // No readable level string (or decompression left an unparsed blob): fall back to the fields.
         f.platformer = level->isPlatformer();
@@ -217,6 +296,9 @@ inline LevelFacts readLevel(GJGameLevel* level, bool mainLevel) {
 
 inline const char* describe(int mode, bool coins) {
     switch (mode) {
+        case UI_MODE_FWCOUNT:
+            return coins ? "Measure per-click frame windows & hardness (coin route)."
+                         : "Measure each click's frame window & level hardness.";
         case UI_MODE_REPLAY:
             return coins ? "Play back the stored coin solution for this level."
                          : "Play back the stored solution for this level.";
@@ -328,6 +410,21 @@ inline std::vector<std::string> finishAtDetails() {
             "Replaying a partial range stops (dies) once passing the Finish StartPos."};
 }
 
+inline std::vector<std::string> countReleasesDetails() {
+    return {"Off (default): counts only press timings (clicks/taps).",
+            "On: also measures release timings (useful for tight wave or ship holds)."};
+}
+
+inline std::vector<std::string> countDingDetails() {
+    return {"On (default): plays a pitch-shifted bell ding on each tight click during Replay Count.",
+            "Tighter frame windows play a deeper ding; wider windows play a higher ding."};
+}
+
+inline std::vector<std::string> countMaxWinDetails() {
+    return {"Only inputs with a frame window up to this limit enter the chart, NaNDL Precision, world circles, and ding SFX.",
+            "Default is 10 frames (matching NaN GD's 1..10 range)."};
+}
+
 // What an (i) button opens: the detail in a small popup whose text scrolls when it is longer than the
 // window (the game's own alert grows with its text and runs off the screen on the longer ones).
 // The geometry, all in the popup's own units (the numbers a port to other UI parts needs):
@@ -378,6 +475,8 @@ protected:
             y -= ui::scaledContentHeight(label) + kParaGap;
         }
         scroll->scrollToTop();
+        scroll->ignoreAnchorPointForPosition(true);
+        scroll->setAnchorPoint({0.f, 0.f});
         scroll->setPosition({(kW - kAreaW) / 2.f, kAreaY});
         scroll->setID("info-scroll"_spr);
         m_mainLayer->addChild(scroll);
@@ -402,7 +501,21 @@ protected:
 
     void keyDown(cocos2d::enumKeyCodes key, double p1) override {
         if (key == cocos2d::enumKeyCodes::KEY_Enter) { onOk(nullptr); return; }
-#if GEODE_COMP_GD_VERSION >= 22090 && !defined(GDSOLVER_GEODE6)
+#if defined(GDSOLVER_GEODE6)
+        if (m_scroll) {
+            using K = cocos2d::enumKeyCodes;
+            float dy = 0.f;
+            if (key == K::KEY_Up) dy = -24.f;
+            else if (key == K::KEY_Down) dy = 24.f;
+            else if (key == K::KEY_PageUp) dy = -kAreaH;
+            else if (key == K::KEY_PageDown) dy = kAreaH;
+            if (dy != 0.f) {
+                const float maxScroll = std::max(0.f, m_scroll->m_contentLayer->getScaledContentSize().height - kAreaH);
+                m_scroll->scrollToFromTop(std::clamp(m_scroll->getScrollFromTop() + dy, 0.f, maxScroll));
+                return;
+            }
+        }
+#elif GEODE_COMP_GD_VERSION >= 22090
         // The text scrolls from the keyboard too (a touch drag is the other way).
         if (m_scroll) {
             using K = cocos2d::enumKeyCodes;
@@ -420,6 +533,70 @@ inline void showInfo(const char* title, const std::vector<std::string>& paragrap
     if (auto* p = InfoPopup::create(title, paragraphs)) p->show();
 }
 
+// Confirmation popup used by Replay Options -> Delete All Solves (built on PopupBase for 2.209 ABI safety).
+class ConfirmDeletePopup : public PopupBase {
+public:
+    static ConfirmDeletePopup* create(std::string levelName, std::function<void()> onConfirm) {
+        auto* r = new ConfirmDeletePopup();
+        if (r->init(std::move(levelName), std::move(onConfirm))) { r->autorelease(); return r; }
+        delete r;
+        return nullptr;
+    }
+
+protected:
+    std::function<void()> m_onConfirm;
+
+    bool init(std::string levelName, std::function<void()> onConfirm) {
+        using namespace cocos2d;
+        if (!PopupBase::init(300.f, 152.f)) return false;
+        this->setID("play-menu-confirm-delete"_spr);
+        m_onConfirm = std::move(onConfirm);
+        const bool countsOnly = (levelName.rfind("counts for ", 0) == 0);
+        this->setTitle(countsOnly ? "Delete Level Counts" : "Delete All Solves");
+
+        const std::string prompt = countsOnly
+            ? ("Delete all saved " + levelName + "?")
+            : ("Delete all saved solves for\n" + levelName + "?");
+        auto* lbl = CCLabelBMFont::create(prompt.c_str(), "chatFont.fnt", 270.f, kCCTextAlignmentCenter);
+        lbl->setScale(.72f);
+        ui::limitNodeWidth(lbl, 270.f, .72f, .35f);
+        lbl->setID("confirm-delete-text"_spr);
+        ui::addChildAtPosition(m_mainLayer, lbl, Anchor::Center, ccp(0.f, 12.f));
+
+        auto* warn = CCLabelBMFont::create(
+            countsOnly ? "Saved solutions are kept untouched." : "All presets and coin solves will be removed.",
+            "chatFont.fnt");
+        warn->setScale(.55f);
+        warn->setColor(kWarnYellow);
+        warn->setID("confirm-delete-warn"_spr);
+        ui::addChildAtPosition(m_mainLayer, warn, Anchor::Center, ccp(0.f, -14.f));
+
+        auto* delSpr = ButtonSprite::create("Delete", 76, true, "goldFont.fnt", "GJ_button_06.png", 28.f, .65f);
+        auto* delBtn = CCMenuItemSpriteExtra::create(delSpr, this, menu_selector(ConfirmDeletePopup::onDelete));
+        delBtn->setID("confirm-delete-yes"_spr);
+        ui::addChildAtPosition(m_buttonMenu, delBtn, Anchor::Bottom, ccp(-54.f, 24.f));
+
+        auto* cancelSpr = ButtonSprite::create("Cancel", 76, true, "goldFont.fnt", "GJ_button_04.png", 28.f, .65f);
+        auto* cancelBtn = CCMenuItemSpriteExtra::create(cancelSpr, this, menu_selector(ConfirmDeletePopup::onCancel));
+        cancelBtn->setID("confirm-delete-cancel"_spr);
+        ui::addChildAtPosition(m_buttonMenu, cancelBtn, Anchor::Bottom, ccp(54.f, 24.f));
+        return true;
+    }
+
+    void onDelete(CCObject*) {
+        auto cb = std::move(m_onConfirm);
+        this->onClose(nullptr);
+        if (cb) cb();
+    }
+
+    void onCancel(CCObject*) { this->onClose(nullptr); }
+
+    void keyDown(cocos2d::enumKeyCodes key, double p1) override {
+        if (key == cocos2d::enumKeyCodes::KEY_Enter) { onDelete(nullptr); return; }
+        PopupBase::keyDown(key, p1);
+    }
+};
+
 // ---- Options: the settings the mod has that a player might want ----------------------------------
 // A second popup over the menu, opened by its Options button (Solve only). Two kinds of rows. The choices about how Solve searches --
 // whether it may hand a wall to the section search, Avoid glitches (off, the glitch margins, or those plus the wave's behaviour) and
@@ -432,11 +609,32 @@ class Options : public PopupBase {
 public:
     using Change = std::function<void(int, int, bool, bool, int, int)>;   // glitch, search, secSolve, partialRange, startIdx, finishIdx
     using ReplayChange = std::function<void(bool)>;                       // the Replay form: fixed replay step on or off
-    // The form a Replay has: the fixed replay step, Hold Play, and Macro Export Folder.
-    static Options* createReplay(bool replayStep, ReplayChange onChange) {
+    using CountChange = std::function<void(bool, bool, int, bool, int, int)>;  // countReleases, countDing, maxWin, partialRange, startIdx, finishIdx
+    using DeletedCallback = std::function<void()>;
+    // The form a Replay has: the fixed replay step, Hold Play, Macro Export Folder, and Delete All Solves.
+    static Options* createReplay(bool replayStep, int levelId, std::string levelName, bool hasAnySolves,
+                                 ReplayChange onChange, DeletedCallback onDeleted = nullptr) {
         auto* r = new Options();
         r->m_replayForm = true;
-        if (r->initReplay(replayStep, std::move(onChange))) { r->autorelease(); return r; }
+        if (r->initReplay(replayStep, levelId, std::move(levelName), hasAnySolves, std::move(onChange), std::move(onDeleted))) {
+            r->autorelease();
+            return r;
+        }
+        delete r;
+        return nullptr;
+    }
+    static Options* createCount(bool countReleases, bool countDing, int maxWin,
+                                bool partialRange, int startPosIdx, int finishPosIdx,
+                                float maxX, std::vector<float> startPosXs,
+                                int levelId, std::string levelName, bool hasAnyCounts,
+                                CountChange onChange, DeletedCallback onDeleted = nullptr) {
+        auto* r = new Options();
+        if (r->initCount(countReleases, countDing, maxWin, partialRange, startPosIdx, finishPosIdx,
+                         maxX, std::move(startPosXs), levelId, std::move(levelName), hasAnyCounts,
+                         std::move(onChange), std::move(onDeleted))) {
+            r->autorelease();
+            return r;
+        }
         delete r;
         return nullptr;
     }
@@ -464,8 +662,22 @@ protected:
     std::vector<float> m_startPosXs;
     bool m_replayForm = false;
     bool m_replayStep = false;
+    bool m_countForm = false;
+    bool m_countReleases = false;
+    bool m_countDing = true;
+    int m_countMaxWin = 10;
+    int m_levelId = 0;
+    std::string m_levelName;
+    bool m_hasAnySolves = false;
     ReplayChange m_onReplay;
+    CountChange m_onCount;
+    DeletedCallback m_onDeleted;
+    ButtonSprite* m_deleteSpr = nullptr;
+    CCMenuItemSpriteExtra* m_deleteBtn = nullptr;
     CCMenuItemToggler* m_stepToggle = nullptr;
+    CCMenuItemToggler* m_relToggle = nullptr;
+    CCMenuItemToggler* m_dingToggle = nullptr;
+    cocos2d::CCLabelBMFont* m_maxWinValue = nullptr;
     Change m_onChange;
     CCMenuItemToggler* m_secToggle = nullptr;
     CCMenuItemToggler* m_menuToggle = nullptr;
@@ -586,14 +798,19 @@ protected:
         return t;
     }
 
-    // The Replay form: 258 high; the fixed replay step row (with its (i)), the Hold Play row and its note,
-    // the Macro Export Folder row (path on its own full-width row, Browse + Reset below it), and OK.
-    bool initReplay(bool replayStep, ReplayChange onChange) {
+    // The Replay form: 294 high; the fixed replay step row (with its (i)), the Hold Play row and its note,
+    // the Macro Export Folder row (path on its own full-width row, Browse + Reset below it), Delete All Solves, and OK.
+    bool initReplay(bool replayStep, int levelId, std::string levelName, bool hasAnySolves,
+                    ReplayChange onChange, DeletedCallback onDeleted) {
         using namespace cocos2d;
-        if (!PopupBase::init(kW, 258.f)) return false;
+        if (!PopupBase::init(kW, 294.f)) return false;
         this->setID("play-menu-options"_spr);
         m_replayStep = replayStep;
+        m_levelId = levelId;
+        m_levelName = std::move(levelName);
+        m_hasAnySolves = hasAnySolves;
         m_onReplay = std::move(onChange);
+        m_onDeleted = std::move(onDeleted);
         this->setTitle("Options");
         m_stepToggle = addToggleRow("replay-step", "Fixed replay step", -48.f, m_replayStep, menu_selector(Options::onReplayStep), 4);
         m_menuToggle = addToggleRow("menu", "Hold Play to open this menu", -82.f, !Mod::get()->getSettingValue<bool>("play-menu"),
@@ -626,12 +843,166 @@ protected:
         resetBtn->setID("export-reset-button"_spr);
         ui::addChildAtPosition(m_buttonMenu, resetBtn, Anchor::Top, ccp(42.f, -172.f));
 
+        m_deleteSpr = ButtonSprite::create("Delete All Solves", 146, true, "goldFont.fnt", "GJ_button_06.png", 26.f, .52f);
+        m_deleteBtn = CCMenuItemSpriteExtra::create(m_deleteSpr, this, menu_selector(Options::onDeleteAllSolves));
+        m_deleteBtn->setID("delete-all-solves-button"_spr);
+        ui::addChildAtPosition(m_buttonMenu, m_deleteBtn, Anchor::Top, ccp(0.f, -214.f));
+        syncDeleteButtonState();
+
         auto* okSpr = ButtonSprite::create("OK", "goldFont.fnt", "GJ_button_01.png", .8f);
         auto* ok = CCMenuItemSpriteExtra::create(okSpr, this, menu_selector(Options::onOk));
         ok->setID("ok-button"_spr);
         ui::addChildAtPosition(m_buttonMenu, ok, Anchor::Bottom, ccp(0.f, 22.f));
         showMenuNote(!Mod::get()->getSettingValue<bool>("play-menu"));
         return true;
+    }
+
+    void syncDeleteButtonState() {
+        if (!m_deleteBtn || !m_deleteSpr) return;
+        m_deleteBtn->setEnabled(m_hasAnySolves);
+        const auto c = m_hasAnySolves ? kWhite : kDim;
+        if (m_deleteSpr->m_BGSprite) m_deleteSpr->m_BGSprite->setColor(c);
+        if (m_deleteSpr->m_label) m_deleteSpr->m_label->setColor(c);
+    }
+
+    bool initCount(bool countReleases, bool countDing, int maxWin,
+                   bool partialRange, int startPosIdx, int finishPosIdx,
+                   float maxX, std::vector<float> startPosXs,
+                   int levelId, std::string levelName, bool hasAnyCounts,
+                   CountChange onChange, DeletedCallback onDeleted) {
+        using namespace cocos2d;
+        if (!PopupBase::init(kSolveW, 416.f)) return false;
+        this->setID("play-menu-options"_spr);
+        m_countForm = true;
+        m_countReleases = countReleases;
+        m_countDing = countDing;
+        m_countMaxWin = std::clamp(maxWin, 5, 15);
+        m_maxX = maxX;
+        m_startPosXs = std::move(startPosXs);
+        m_partialRange = partialRange && !m_startPosXs.empty();
+        m_startPosIdx = startPosIdx;
+        m_finishPosIdx = finishPosIdx;
+        clampRange();
+        m_levelId = levelId;
+        m_levelName = std::move(levelName);
+        m_hasAnySolves = hasAnyCounts;
+        m_onCount = std::move(onChange);
+        m_onDeleted = std::move(onDeleted);
+        this->setTitle("Count Options");
+
+        m_relToggle = addToggleRow("count-releases", "Count releases too", -46.f, m_countReleases,
+                                   menu_selector(Options::onCountReleases), 8);
+        m_dingToggle = addToggleRow("count-ding", "Ding sound effect", -74.f, m_countDing,
+                                    menu_selector(Options::onCountDing), 9);
+        choiceRow("Max counted window", "count-maxwin", -102.f, menu_selector(Options::onCountMaxWin),
+                  m_maxWinValue, 10, nullptr, nullptr, 86.f);
+        m_menuToggle = addToggleRow("menu", "Hold Play to open this menu", -156.f,
+                                    !Mod::get()->getSettingValue<bool>("play-menu"),
+                                    menu_selector(Options::onMenuSetting), 3);
+        m_menuNote = CCLabelBMFont::create("", "chatFont.fnt");
+        m_menuNote->setScale(.55f);
+        m_menuNote->setColor(kWarnYellow);
+        m_menuNote->setID("menu-note"_spr);
+        ui::addChildAtPosition(m_mainLayer, m_menuNote, Anchor::Top, ccp(0, -172.f));
+
+        m_partialToggle = addToggleRow("partial-range", "Partial range", -192.f, m_partialRange,
+                                       menu_selector(Options::onPartialRange), 5, &m_partialLabel);
+        m_startAtTitle = choiceRow("Start at", "start-at", -220.f, menu_selector(Options::onStartAt),
+                                   m_startAtValue, 6, &m_startAtLeft, &m_startAtRight, 108.f);
+        m_finishAtTitle = choiceRow("Finish at", "finish-at", -274.f, menu_selector(Options::onFinishAt),
+                                    m_finishAtValue, 7, &m_finishAtLeft, &m_finishAtRight, 108.f);
+        if (m_startPosXs.empty()) {
+            m_partialToggle->setEnabled(false);
+            tintToggle(m_partialToggle, kDim);
+            if (m_partialLabel) m_partialLabel->setColor(kDim);
+        }
+
+        m_deleteSpr = ButtonSprite::create("Delete Level Counts", 156, true, "goldFont.fnt", "GJ_button_06.png", 26.f, .52f);
+        m_deleteBtn = CCMenuItemSpriteExtra::create(m_deleteSpr, this, menu_selector(Options::onDeleteAllCounts));
+        m_deleteBtn->setID("delete-all-counts-button"_spr);
+        ui::addChildAtPosition(m_buttonMenu, m_deleteBtn, Anchor::Top, ccp(0.f, -338.f));
+        syncDeleteButtonState();
+
+        auto* okSpr = ButtonSprite::create("OK", "goldFont.fnt", "GJ_button_01.png", .8f);
+        auto* ok = CCMenuItemSpriteExtra::create(okSpr, this, menu_selector(Options::onOk));
+        ok->setID("ok-button"_spr);
+        ui::addChildAtPosition(m_buttonMenu, ok, Anchor::Bottom, ccp(0.f, 24.f));
+
+        refreshCount();
+        showMenuNote(!Mod::get()->getSettingValue<bool>("play-menu"));
+        return true;
+    }
+
+    void refreshCount() {
+        if (m_maxWinValue) {
+            std::string s = std::to_string(m_countMaxWin) + " frames";
+            m_maxWinValue->setString(s.c_str());
+            ui::limitNodeWidth(m_maxWinValue, 140.f, .55f, .3f);
+            m_maxWinValue->setColor(kWhite);
+        }
+        refreshRangeUi();
+    }
+
+    void notifyCountChanged() {
+        if (m_onCount) {
+            m_onCount(m_countReleases, m_countDing, m_countMaxWin,
+                      m_partialRange, m_startPosIdx, m_finishPosIdx);
+        }
+    }
+
+    void onCountReleases(CCObject*) {
+        m_countReleases = !m_relToggle->isToggled();
+        notifyCountChanged();
+    }
+
+    void onCountDing(CCObject*) {
+        m_countDing = !m_dingToggle->isToggled();
+        notifyCountChanged();
+    }
+
+    void onCountMaxWin(CCObject* sender) {
+        const int dir = static_cast<cocos2d::CCNode*>(sender)->getTag();
+        m_countMaxWin = std::clamp(m_countMaxWin + dir, 5, 15);
+        refreshCount();
+        notifyCountChanged();
+    }
+
+    void onDeleteAllCounts(CCObject*) {
+        if (!m_hasAnySolves || m_levelId <= 0) return;
+        Ref<Options> self = this;
+        const std::string displayName = m_levelName.empty()
+            ? ("level " + std::to_string(m_levelId))
+            : m_levelName;
+        auto* confirm = ConfirmDeletePopup::create("counts for " + displayName, [self, displayName]() {
+            const int removed = deleteLevelCounts(self->m_levelId);
+            self->m_hasAnySolves = false;
+            self->syncDeleteButtonState();
+            if (self->m_onDeleted) self->m_onDeleted();
+            notify::show(removed > 0
+                             ? ("Deleted saved counts for " + displayName)
+                             : "No saved counts found to delete",
+                         NotificationIcon::Success, 3.5f);
+        });
+        if (confirm) confirm->show();
+    }
+
+    void onDeleteAllSolves(CCObject*) {
+        if (!m_hasAnySolves || m_levelId <= 0) return;
+        Ref<Options> self = this;
+        const std::string displayName = m_levelName.empty()
+            ? ("level " + std::to_string(m_levelId))
+            : m_levelName;
+        auto* confirm = ConfirmDeletePopup::create(displayName, [self, displayName]() {
+            const int removed = deleteLevelSolves(self->m_levelId);
+            self->m_hasAnySolves = false;
+            self->syncDeleteButtonState();
+            if (self->m_onDeleted) self->m_onDeleted();
+            notify::show(removed > 0
+                             ? ("Deleted saved solves for " + displayName)
+                             : "No saved solves found to delete",
+                         NotificationIcon::Success, 3.5f);
+        });
+        if (confirm) confirm->show();
     }
 
     void onResetExportPath(CCObject*) {
@@ -820,14 +1191,7 @@ protected:
         showMenuNote(hold);
     }
 
-    void refresh() {
-        m_glitchValue->setString(uiGlitchName(m_glitch));
-        ui::limitNodeWidth(m_glitchValue, 150.f, .6f, .3f);
-        m_glitchValue->setColor(m_glitch == UI_GLITCH_OFF ? kWhite : kWarnYellow);
-        m_searchValue->setString(m_search == UI_SEARCH_DP ? "DP (default)" : uiSearchName(m_search));
-        ui::limitNodeWidth(m_searchValue, 150.f, .6f, .3f);
-        m_searchValue->setColor(m_search == UI_SEARCH_DP ? kWhite : kWarnRed);
-
+    void refreshRangeUi() {
         const bool rangeEnabled = m_partialRange && !m_startPosXs.empty();
         const auto cText = rangeEnabled ? kWhite : kDim;
         if (m_startAtTitle) m_startAtTitle->setColor(cText);
@@ -847,6 +1211,17 @@ protected:
             b->setEnabled(rangeEnabled);
             tintBtn(b, cText);
         }
+    }
+
+    void refresh() {
+        m_glitchValue->setString(uiGlitchName(m_glitch));
+        ui::limitNodeWidth(m_glitchValue, 150.f, .6f, .3f);
+        m_glitchValue->setColor(m_glitch == UI_GLITCH_OFF ? kWhite : kWarnYellow);
+        m_searchValue->setString(m_search == UI_SEARCH_DP ? "DP (default)" : uiSearchName(m_search));
+        ui::limitNodeWidth(m_searchValue, 150.f, .6f, .3f);
+        m_searchValue->setColor(m_search == UI_SEARCH_DP ? kWhite : kWarnRed);
+
+        refreshRangeUi();
 
         if (m_onChange) m_onChange(m_glitch, m_search, m_secSolve, m_partialRange, m_startPosIdx, m_finishPosIdx);
     }
@@ -864,7 +1239,12 @@ protected:
             m_startPosIdx = 0;
         }
         clampRange();
-        refresh();
+        if (m_countForm) {
+            refreshCount();
+            notifyCountChanged();
+        } else {
+            refresh();
+        }
     }
 
     void onStartAt(CCObject* sender) {
@@ -875,7 +1255,12 @@ protected:
         const int nextPos = (curPos + dir + choices) % choices;
         m_startPosIdx = nextPos - 1;
         clampRange();
-        refresh();
+        if (m_countForm) {
+            refreshCount();
+            notifyCountChanged();
+        } else {
+            refresh();
+        }
     }
 
     void onFinishAt(CCObject* sender) {
@@ -888,7 +1273,12 @@ protected:
         }
         const int next = (cur + dir + (int)list.size()) % (int)list.size();
         m_finishPosIdx = list[next];
-        refresh();
+        if (m_countForm) {
+            refreshCount();
+            notifyCountChanged();
+        } else {
+            refresh();
+        }
     }
 
     void onGlitch(CCObject* sender) {
@@ -915,6 +1305,9 @@ protected:
             case 5: showInfo("Partial range", partialRangeDetails()); break;
             case 6: showInfo("Start at", startAtDetails()); break;
             case 7: showInfo("Finish at", finishAtDetails()); break;
+            case 8: showInfo("Count releases too", countReleasesDetails()); break;
+            case 9: showInfo("Ding sound effect", countDingDetails()); break;
+            case 10: showInfo("Max counted window", countMaxWinDetails()); break;
             default: showInfo("Search", searchDetails()); break;
         }
     }
@@ -922,6 +1315,17 @@ protected:
     // The arrow keys move the search, as they did when it was the only choice here; the glitch choice
     // takes the up and down keys.
     void keyDown(cocos2d::enumKeyCodes key, double p1) override {
+        if (m_countForm) {
+            if (key == cocos2d::enumKeyCodes::KEY_Left || key == cocos2d::enumKeyCodes::KEY_Right) {
+                m_countMaxWin = std::clamp(m_countMaxWin + (key == cocos2d::enumKeyCodes::KEY_Left ? -1 : 1), 5, 15);
+                refreshCount();
+                notifyCountChanged();
+                return;
+            }
+            if (key == cocos2d::enumKeyCodes::KEY_Enter) { onOk(nullptr); return; }
+            PopupBase::keyDown(key, p1);
+            return;
+        }
         if (m_replayForm) {
             if (key == cocos2d::enumKeyCodes::KEY_Enter) { onOk(nullptr); return; }
             PopupBase::keyDown(key, p1);
@@ -958,7 +1362,9 @@ protected:
     LevelFacts m_facts;
     std::function<void()> m_play;
     int m_mode = UI_MODE_NORMAL;
-    bool m_coins = false;
+    bool m_coins = false;         // Solve tab's Coins choice
+    bool m_replayCoins = false;   // Replay tab's Coins choice (auto-synced / locked by selected preset)
+    bool m_countCoins = false;    // Count tab's Coins choice (auto-synced / locked by selected preset)
     bool m_started = false;
     ButtonSprite* m_modeSpr[UI_MODE_COUNT] = {};
     cocos2d::CCLabelBMFont* m_desc = nullptr;
@@ -971,7 +1377,17 @@ protected:
     bool m_partialRange = false;
     int m_startPosIdx = -1;
     int m_finishPosIdx = -1;
+    bool m_countPartialRange = false;
+    int m_countStartPosIdx = -1;
+    int m_countFinishPosIdx = -1;
     bool m_replayStep = false;   // the Replay form of Options: fixed replay step (saved "play-replaystep")
+    bool m_countReleases = false;
+    bool m_countDing = true;
+    int m_countMaxWin = 10;
+    bool m_countTrajectory = false;
+    bool m_replayTrajectory = true;
+    CCMenuItemToggler* m_trajToggle = nullptr;
+    cocos2d::CCLabelBMFont* m_trajLabel = nullptr;
     CCMenuItemSpriteExtra* m_optBtn = nullptr;
     cocos2d::CCLabelBMFont* m_note = nullptr;
     cocos2d::CCLabelBMFont* m_rngNote = nullptr;
@@ -989,31 +1405,38 @@ protected:
     CCMenuItemSpriteExtra* m_startBtn = nullptr;
     ButtonSprite* m_exportSpr = nullptr;
     CCMenuItemSpriteExtra* m_exportBtn = nullptr;
+    ButtonSprite* m_replayCountSpr = nullptr;
+    CCMenuItemSpriteExtra* m_replayCountBtn = nullptr;
     cocos2d::CCLabelBMFont* m_replayStats = nullptr;
-    int m_profile = PROFILE_NORMAL;
+    cocos2d::CCLabelBMFont* m_countStats = nullptr;
+    cocos2d::CCDrawNode* m_hardnessBar = nullptr;
+    int m_profile = PROFILE_NORMAL;         // Solve tab's selected preset
+    int m_replayProfile = PROFILE_NORMAL;   // Replay tab's selected preset
+    int m_countProfile = PROFILE_HUMAN;     // Count tab's selected preset (prefers Human)
     cocos2d::CCLabelBMFont* m_profileDesc = nullptr;
     ButtonSprite* m_profileSpr[PROFILE_COUNT] = {};
     CCMenuItemSpriteExtra* m_profileBtn[PROFILE_COUNT] = {};
 
-    // With one note the popup is 334 high (keeping 24 units of room below the second row of profile
-    // buttons at -229); each further note adds a row to it, so the notes never climb into the
-    // profile buttons or the checkbox rows. fitScale() scales the popup uniformly when taller
-    // than GD's 320px virtual height.
-    static constexpr float kW = 340.f, kH = 334.f;
-    static constexpr float kModeY = -82.f, kDescY = -121.f, kCoinY = -153.f, kExportY = -196.f;   // from the top edge
-    static constexpr float kReplayStatsY = -225.f;
-    static constexpr float kProfileDescY = -175.f;
-    static constexpr float kProfileRow1Y = -199.f, kProfileRow2Y = -229.f;
-    static constexpr float kNoteY = 56.f, kStartY = 28.f;   // from the bottom edge
+    // Visual tab order puts Count cleanly between Normal and Replay while preserving enum IDs.
+    static constexpr int kTabOrder[UI_MODE_COUNT] = {
+        UI_MODE_NORMAL, UI_MODE_FWCOUNT, UI_MODE_REPLAY, UI_MODE_SOLVE
+    };
+
+    // Non-overlapping spacious 4-tab layout.
+    static constexpr float kW = 392.f, kH = 384.f;
+    static constexpr float kModeY = -82.f, kDescY = -119.f, kCoinY = -151.f;   // from the top edge
+    static constexpr float kProfileDescY = -173.f;
+    static constexpr float kProfileRow1Y = -196.f, kProfileRow2Y = -224.f;
+    static constexpr float kReplayStatsY = -250.f, kExportY = -278.f;
+    static constexpr float kNoteY = 58.f, kStartY = 28.f;   // from the bottom edge
     static constexpr float kNoteRow = 14.f;   // the level's notes stack up from the bot note
 
     static std::string modVersion() { return Mod::get()->getVersion().toVString(); }
 
-    // The version that filed the stored solution for these coins when it is not this one ("an
-    // earlier version" for a solution filed before versions were written), or "" -- no solution,
-    // or this version's (see solvedWithPath).
-    std::string olderSolve(bool coins) const {
-        const std::string path = uiSolutionPath(m_levelId, coins);
+    // The version that filed the stored solution for (profile, coins) when it is not this one
+    // ("an earlier version" for a solution filed before versions were written), or "".
+    std::string olderSolve(int profile, bool coins) const {
+        const std::string path = uiSolutionPath(m_levelId, coins, profile);
         std::vector<InputCmd> plan;
         if (!loadInputsFile(path, plan, true)) return {};
         const std::string v = readSolvedWith(path);
@@ -1029,8 +1452,12 @@ protected:
                              + (m_facts.newer && !m_facts.official ? 1 : 0)
                              + (m_facts.attempts ? 1 : 0)
                              + (m_facts.twoPlayer ? 1 : 0);
-        const int solved = (!olderSolve(false).empty()
-                            || (m_facts.coins > 0 && !olderSolve(true).empty())) ? 1 : 0;
+        bool anyOlder = false;
+        for (int p = 0; p < PROFILE_COUNT && !anyOlder; ++p) {
+            if (!olderSolve(p, false).empty()) anyOlder = true;
+            if (m_facts.coins > 0 && !olderSolve(p, true).empty()) anyOlder = true;
+        }
+        const int solved = anyOlder ? 1 : 0;
         // ...and one row kept for the line about what Options changed, which comes and goes with the
         // choices (it is one line however many of them there are, with an (i) button for the detail).
         return std::max(unsolved, solved) + (m_facts.random ? 1 : 0) + 1;
@@ -1054,40 +1481,21 @@ protected:
         m_levelId = levelKeyId(level);
         if (!PopupBase::init(kW, kH + kNoteRow * (float)std::max(0, noteCount() - 1)))
             return false;
-        // ...and the stored solutions the version line is decided from.
-        auto solution = [this](bool coins) -> std::string {
-            const std::string path = uiSolutionPath(m_levelId, coins);
-            std::vector<InputCmd> plan;
-            if (!loadInputsFile(path, plan, true)) return "none";
-            const std::string v = readSolvedWith(path);
-            return v.empty() ? std::string("stored, version not recorded") : "stored by " + v;
-        };
-        log::info("play menu: lv{} solutions: plain {}, coins {} (this is {})", m_levelId,
-                  solution(false), solution(true), modVersion());
+        // Log stored solutions per preset for diagnostics.
+        m_profile = std::clamp(Mod::get()->getSavedValue<int>("play-profile", PROFILE_NORMAL),
+                               0, PROFILE_COUNT - 1);
+        m_coins = g_uiCoins && m_facts.coins > 0;
+        if (pickInitialReplaySelection()) {
+            m_mode = UI_MODE_REPLAY;
+        } else {
+            m_mode = UI_MODE_SOLVE;
+        }
+        pickInitialCountSelection();
+
         this->setID("play-menu"_spr);
         m_level = level;
         m_facts = facts;
         m_play = std::move(play);
-        // The menu opens on what can be done with the level now: Replay where a solution is
-        // stored -- the coin one, with Coins ticked, when the level has coins and it is stored --
-        // and Solve only where none is. On Solve, Coins keeps the last Start's choice. A level
-        // without coins has nothing for the switch to route for: it stays off there, and the
-        // choice made on a level that has them is not overwritten by this one (onStart).
-        const int id = m_levelId;
-        auto stored = [id](bool coins) {
-            std::vector<InputCmd> plan;
-            return loadInputsFile(uiSolutionPath(id, coins), plan, true);
-        };
-        if (m_facts.coins > 0 && stored(true)) {
-            m_mode = UI_MODE_REPLAY;
-            m_coins = true;
-        } else if (stored(false)) {
-            m_mode = UI_MODE_REPLAY;
-            m_coins = false;
-        } else {
-            m_mode = UI_MODE_SOLVE;
-            m_coins = g_uiCoins && m_facts.coins > 0;
-        }
 
         this->setTitle("GD Solver");
         auto* name = CCLabelBMFont::create(level->m_levelName.c_str(), "bigFont.fnt");
@@ -1096,17 +1504,24 @@ protected:
         name->setID("level-name"_spr);
         ui::addChildAtPosition(m_mainLayer, name, Anchor::Top, ccp(0, -46));
 
-        const char* ids[UI_MODE_COUNT] = {"normal-button"_spr, "replay-button"_spr,
-                                          "solve-button"_spr};
-        for (int m = 0; m < UI_MODE_COUNT; ++m) {
-            m_modeSpr[m] = ButtonSprite::create(uiModeName(m), 76, true, "bigFont.fnt",
-                                                "GJ_button_04.png", 30.f, .6f);
+        auto idForMode = [](int m) -> const char* {
+            switch (m) {
+                case UI_MODE_FWCOUNT: return "count-button"_spr;
+                case UI_MODE_REPLAY:  return "replay-button"_spr;
+                case UI_MODE_SOLVE:   return "solve-button"_spr;
+                default:              return "normal-button"_spr;
+            }
+        };
+        for (int slot = 0; slot < UI_MODE_COUNT; ++slot) {
+            const int m = kTabOrder[slot];
+            m_modeSpr[m] = ButtonSprite::create(uiModeName(m), 62, true, "bigFont.fnt",
+                                                "GJ_button_04.png", 28.f, .50f);
             auto* btn = CCMenuItemSpriteExtra::create(m_modeSpr[m], this,
                                                       menu_selector(Popup::onMode));
             btn->setTag(m);
-            btn->setID(ids[m]);
+            btn->setID(idForMode(m));
             ui::addChildAtPosition(m_buttonMenu, btn, Anchor::Top,
-                                   ccp(-100.f + 100.f * m, kModeY));
+                                   ccp(-135.f + 90.f * slot, kModeY));
         }
 
         m_desc = CCLabelBMFont::create("", "chatFont.fnt", 300.f, kCCTextAlignmentCenter);
@@ -1118,7 +1533,7 @@ protected:
         const bool haveCoins = m_facts.coins > 0;
         m_coinToggle = CCMenuItemToggler::createWithStandardSprites(
             this, menu_selector(Popup::onCoins), .6f);
-        m_coinToggle->toggle(m_coins);
+        m_coinToggle->toggle(activeCoins());
         m_coinToggle->setID("coins-toggle"_spr);
         m_coinLabel = CCLabelBMFont::create(haveCoins ? "Coins" : "Coins: none in this level",
                                             "bigFont.fnt");
@@ -1134,18 +1549,28 @@ protected:
         ui::addChildAtPosition(m_mainLayer, m_coinLabel, Anchor::Top,
                                ccp(left + boxW + gap, kCoinY));
         if (!haveCoins) {
-            // Refused, and shown to be: the box greys out and the label says why.
-            m_coinToggle->setEnabled(false);
-            for (auto* b : {m_coinToggle->m_offButton, m_coinToggle->m_onButton})
-                if (auto* spr = geode::cast::typeinfo_cast<CCSprite*>(b->getNormalImage()))
-                    spr->setColor(kDim);
-            m_coinLabel->setColor(kDim);
+            setCoinsToggleUi(false);
         }
         // Options: Avoid glitches and the search, choices about how Solve searches, so the button
         // is only shown there. They keep the last Start's choices (saved values), like Coins.
         m_glitch = savedGlitchMode();
         m_secSolve = Mod::get()->getSavedValue<bool>("play-secsolve", true);
         m_replayStep = Mod::get()->getSavedValue<bool>("play-replaystep", false);
+        m_countReleases = Mod::get()->getSavedValue<bool>("play-count-releases", false);
+        m_countDing = Mod::get()->getSavedValue<bool>("play-count-ding", true);
+        m_countMaxWin = std::clamp(Mod::get()->getSavedValue<int>("play-count-maxwin", 10), 5, 15);
+        m_countTrajectory = Mod::get()->getSavedValue<bool>("play-count-trajectory", false);
+        m_replayTrajectory = Mod::get()->getSavedValue<bool>("play-replay-trajectory", true);
+        m_trajToggle = CCMenuItemToggler::createWithStandardSprites(
+            this, menu_selector(Popup::onTrajectory), .6f);
+        m_trajToggle->toggle(m_mode == UI_MODE_REPLAY ? m_replayTrajectory : m_countTrajectory);
+        m_trajToggle->setID("count-trajectory-toggle"_spr);
+        m_trajLabel = CCLabelBMFont::create("Trajectory", "bigFont.fnt");
+        m_trajLabel->setScale(.42f);
+        m_trajLabel->setAnchorPoint({0.f, .5f});
+        m_trajLabel->setID("count-trajectory-label"_spr);
+        ui::addChildAtPosition(m_buttonMenu, m_trajToggle, Anchor::Top, ccp(40.f, kCoinY));
+        ui::addChildAtPosition(m_mainLayer, m_trajLabel, Anchor::Top, ccp(64.f, kCoinY));
         m_search = std::clamp(Mod::get()->getSavedValue<int>("play-search", UI_SEARCH_DP), 0,
                               UI_SEARCH_COUNT - 1);
         {
@@ -1207,21 +1632,33 @@ protected:
         m_exportBtn->setID("export-macro-button"_spr);
         ui::addChildAtPosition(m_buttonMenu, m_exportBtn, Anchor::Top, ccp(0.f, kExportY));
 
+        m_replayCountSpr = ButtonSprite::create("Replay Count", 118, true, "goldFont.fnt", "GJ_button_04.png", 26.f, .58f);
+        m_replayCountBtn = CCMenuItemSpriteExtra::create(m_replayCountSpr, this, menu_selector(Popup::onReplayCount));
+        m_replayCountBtn->setID("replay-count-button"_spr);
+        ui::addChildAtPosition(m_buttonMenu, m_replayCountBtn, Anchor::Top, ccp(0.f, kExportY));
+
         m_replayStats = CCLabelBMFont::create("", "chatFont.fnt");
         m_replayStats->setScale(.55f);
         m_replayStats->setColor({185, 235, 255});
         m_replayStats->setID("replay-stats"_spr);
         ui::addChildAtPosition(m_mainLayer, m_replayStats, Anchor::Top, ccp(0.f, kReplayStatsY));
 
-        m_profile = std::clamp(Mod::get()->getSavedValue<int>("play-profile", PROFILE_NORMAL),
-                               0, PROFILE_COUNT - 1);
-        m_profileDesc = CCLabelBMFont::create("", "chatFont.fnt", 320.f, kCCTextAlignmentCenter);
+        m_countStats = CCLabelBMFont::create("", "chatFont.fnt");
+        m_countStats->setScale(.55f);
+        m_countStats->setID("count-stats"_spr);
+        ui::addChildAtPosition(m_mainLayer, m_countStats, Anchor::Top, ccp(0.f, kReplayStatsY + 4.f));
+
+        m_hardnessBar = CCDrawNode::create();
+        m_hardnessBar->setID("hardness-bar"_spr);
+        ui::addChildAtPosition(m_mainLayer, m_hardnessBar, Anchor::Top, ccp(0.f, kReplayStatsY - 10.f));
+
+        m_profileDesc = CCLabelBMFont::create("", "chatFont.fnt");
         m_profileDesc->setScale(.55f);
-        m_profileDesc->setColor({255, 230, 140});
+        m_profileDesc->setColor({210, 235, 255});
         m_profileDesc->setID("profile-desc"_spr);
         ui::addChildAtPosition(m_mainLayer, m_profileDesc, Anchor::Top, ccp(0.f, kProfileDescY));
 
-        const float colX[3] = {-102.f, 0.f, 102.f};
+        const float colX[3] = {-104.f, 0.f, 104.f};
         for (int p = 0; p < PROFILE_COUNT; ++p) {
             const float y = (p < 3) ? kProfileRow1Y : kProfileRow2Y;
             const float x = colX[p % 3];
@@ -1284,35 +1721,241 @@ public:
 
 protected:
 
+    static std::string formatRangeSpan(int startIdx, int finishIdx) {
+        const std::string s = startIdx < 0 ? "0%" : ("SP #" + std::to_string(startIdx + 1));
+        const std::string e = finishIdx < 0 ? "100%" : ("SP #" + std::to_string(finishIdx + 1));
+        return s + " -> " + e;
+    }
+
     std::string rangeSummary() const {
         if (!m_partialRange || m_facts.startPosXs.empty() || (m_startPosIdx < 0 && m_finishPosIdx < 0))
             return {};
-        const std::string s = m_startPosIdx < 0 ? "0%" : ("SP #" + std::to_string(m_startPosIdx + 1));
-        const std::string e = m_finishPosIdx < 0 ? "100%" : ("SP #" + std::to_string(m_finishPosIdx + 1));
-        return s + " -> " + e;
+        return formatRangeSpan(m_startPosIdx, m_finishPosIdx);
+    }
+
+    std::string countRangeSummary() const {
+        if (!m_countPartialRange || m_facts.startPosXs.empty() || (m_countStartPosIdx < 0 && m_countFinishPosIdx < 0))
+            return {};
+        return formatRangeSpan(m_countStartPosIdx, m_countFinishPosIdx);
+    }
+
+    bool activeCoins() const {
+        if (m_mode == UI_MODE_REPLAY) return m_replayCoins;
+        if (m_mode == UI_MODE_FWCOUNT) return m_countCoins;
+        return m_coins;
+    }
+
+    int activeProfile() const {
+        if (m_mode == UI_MODE_REPLAY) return m_replayProfile;
+        if (m_mode == UI_MODE_FWCOUNT) return m_countProfile;
+        return m_profile;
     }
 
     // Replay needs a file it can play: one that is there and holds at least one input, which is
     // the test the session itself applies (loadInputsFile).
-    bool hasSolution() const {
+    bool hasSolutionFor(int profile, bool coins) const {
+        if (coins && m_facts.coins <= 0) return false;
         std::vector<InputCmd> plan;
-        return loadInputsFile(uiSolutionPath(m_levelId, m_coins), plan, true);
+        return loadInputsFile(uiSolutionPath(m_levelId, coins, profile), plan, true);
     }
 
-    void refresh() {
+    bool presetHasAny(int profile) const {
+        return hasSolutionFor(profile, false) || hasSolutionFor(profile, true);
+    }
+
+    bool anyPresetSolved() const {
+        for (int p = 0; p < PROFILE_COUNT; ++p) {
+            if (presetHasAny(p)) return true;
+        }
+        return false;
+    }
+
+    bool hasSolution() const {
+        return hasSolutionFor(activeProfile(), activeCoins());
+    }
+
+    bool hasCountFor(int profile, bool coins) const {
+        if (!hasSolutionFor(profile, coins)) return false;
+        framecount::CountSummary cs;
+        return framecount::readCountSummary(uiSolutionPath(m_levelId, coins, profile), cs);
+    }
+
+    bool presetHasAnyCount(int profile) const {
+        return hasCountFor(profile, false) || hasCountFor(profile, true);
+    }
+
+    bool anyLevelCounts() const {
+        for (int p = 0; p < PROFILE_COUNT; ++p) {
+            if (presetHasAnyCount(p)) return true;
+        }
+        return false;
+    }
+
+    void syncCountCoinsForProfile() {
+        const bool hasPlain = hasSolutionFor(m_countProfile, false);
+        const bool hasCoins = hasSolutionFor(m_countProfile, true);
+        if (hasCoins && !hasPlain) m_countCoins = true;
+        else if (!hasCoins) m_countCoins = false;
+        else if (hasCountFor(m_countProfile, true) && !hasCountFor(m_countProfile, false)) m_countCoins = true;
+    }
+
+    bool pickInitialCountSelection() {
+        int chosen = -1;
+        // Prefer Human first if solved (or already counted), else first counted, else first solved.
+        if (presetHasAny(PROFILE_HUMAN)) {
+            chosen = PROFILE_HUMAN;
+        } else {
+            for (int p = 0; p < PROFILE_COUNT && chosen < 0; ++p) {
+                if (presetHasAnyCount(p)) chosen = p;
+            }
+            for (int p = 0; p < PROFILE_COUNT && chosen < 0; ++p) {
+                if (presetHasAny(p)) chosen = p;
+            }
+        }
+        if (chosen < 0) {
+            m_countProfile = PROFILE_HUMAN;
+            m_countCoins = false;
+            return false;
+        }
+        m_countProfile = chosen;
+        m_countCoins = hasCountFor(chosen, true) || (!hasCountFor(chosen, false) && !hasSolutionFor(chosen, false) && hasSolutionFor(chosen, true));
+        syncCountCoinsForProfile();
+        return true;
+    }
+
+    void syncReplayCoinsForProfile() {
+        const bool hasPlain = hasSolutionFor(m_replayProfile, false);
+        const bool hasCoins = hasSolutionFor(m_replayProfile, true);
+        if (hasCoins && !hasPlain) m_replayCoins = true;
+        else if (!hasCoins) m_replayCoins = false;
+        // When both plain and coins exist for this preset, preserve the user's m_replayCoins toggle.
+    }
+
+    bool pickInitialReplaySelection() {
+        int chosen = -1;
+        if (presetHasAny(m_profile)) {
+            chosen = m_profile;
+        } else {
+            for (int p = 0; p < PROFILE_COUNT; ++p) {
+                if (presetHasAny(p)) { chosen = p; break; }
+            }
+        }
+        if (chosen < 0) {
+            m_replayProfile = PROFILE_NORMAL;
+            m_replayCoins = false;
+            return false;
+        }
+        m_replayProfile = chosen;
+        m_replayCoins = hasSolutionFor(chosen, true);
+        return true;
+    }
+
+    void setCoinsToggleUi(bool enabled) {
+        if (!m_coinToggle) return;
+        m_coinToggle->setEnabled(enabled);
+        const auto c = enabled ? kWhite : kDim;
+        for (auto* b : {m_coinToggle->m_offButton, m_coinToggle->m_onButton})
+            if (b) if (auto* spr = geode::cast::typeinfo_cast<cocos2d::CCSprite*>(b->getNormalImage()))
+                spr->setColor(c);
+        if (m_coinLabel) m_coinLabel->setColor(c);
+    }
+
+    std::string formatReplayRangeStat(const SolutionRange& sr) const {
+        if (!sr.active) return {};
+        if (sr.partial && (sr.startIdx >= 0 || sr.endIdx >= 0)) {
+            auto fmtEnd = [this](int idx, bool isStart) -> std::string {
+                if (idx < 0) return isStart ? "0%" : "100%";
+                std::string s = "SP #" + std::to_string(idx + 1);
+                if (idx < (int)m_facts.startPosXs.size() && m_facts.maxX > 1.f) {
+                    const int pct = std::clamp<int>(
+                        std::lround(100.0 * m_facts.startPosXs[idx] / m_facts.maxX), 0, 99);
+                    s += " (" + std::to_string(pct) + "%)";
+                }
+                return s;
+            };
+            return " | " + fmtEnd(sr.startIdx, true) + " -> " + fmtEnd(sr.endIdx, false);
+        }
+        if (sr.earlyExit) {
+            char buf[40];
+            std::snprintf(buf, sizeof(buf), " | Partial (%.0f%%)", sr.stopPct);
+            return std::string(buf);
+        }
+        return {};
+    }
+
+    void refresh(bool syncCoinWidget = true, bool syncTrajWidget = true) {
+        using namespace cocos2d;
         for (int m = 0; m < UI_MODE_COUNT; ++m)
             m_modeSpr[m]->updateBGImage(m == m_mode ? "GJ_button_01.png" : "GJ_button_04.png");
         const bool bot = m_mode != UI_MODE_NORMAL;
+        const bool isReplay = (m_mode == UI_MODE_REPLAY);
+        const bool isSolve = (m_mode == UI_MODE_SOLVE);
+        const bool isCount = (m_mode == UI_MODE_FWCOUNT);
+
+        if (isReplay) {
+            if (!presetHasAny(m_replayProfile)) pickInitialReplaySelection();
+            syncReplayCoinsForProfile();
+        } else if (isCount) {
+            if (!presetHasAny(m_countProfile)) pickInitialCountSelection();
+            syncCountCoinsForProfile();
+        }
+        const bool curCoins = activeCoins();
+        const int curProfile = activeProfile();
+
         m_coinToggle->setVisible(bot);
         m_coinLabel->setVisible(bot);
-        m_optBtn->setVisible(m_mode == UI_MODE_SOLVE || m_mode == UI_MODE_REPLAY);
-        m_optBtn->setEnabled(m_mode == UI_MODE_SOLVE || m_mode == UI_MODE_REPLAY);
+        if (isReplay) {
+            const bool hasPlain = hasSolutionFor(m_replayProfile, false);
+            const bool hasCoins = hasSolutionFor(m_replayProfile, true);
+            setCoinsToggleUi(m_facts.coins > 0 && hasPlain && hasCoins);
+        } else if (isCount) {
+            const bool hasPlain = hasSolutionFor(m_countProfile, false);
+            const bool hasCoins = hasSolutionFor(m_countProfile, true);
+            setCoinsToggleUi(m_facts.coins > 0 && hasPlain && hasCoins);
+        } else if (isSolve) {
+            setCoinsToggleUi(m_facts.coins > 0);
+        }
+        if (syncCoinWidget && m_coinToggle->isToggled() != curCoins) {
+            m_coinToggle->toggle(curCoins);
+        }
+        if (m_trajToggle && m_trajLabel) {
+            const bool showTraj = (isCount || isReplay);
+            const bool curTraj = isReplay ? m_replayTrajectory : m_countTrajectory;
+            m_trajToggle->setVisible(showTraj);
+            m_trajToggle->setEnabled(showTraj);
+            m_trajLabel->setVisible(showTraj);
+            if (syncTrajWidget && m_trajToggle->isToggled() != curTraj) {
+                m_trajToggle->toggle(curTraj);
+            }
+            const float boxW = 18.f, gap = 6.f, midGap = 24.f;
+            const float wCoin = boxW + gap + ui::scaledContentWidth(m_coinLabel);
+            const float wTraj = boxW + gap + ui::scaledContentWidth(m_trajLabel);
+            const float coinLeft = showTraj ? -(wCoin + midGap + wTraj) * 0.5f : -(wCoin * 0.5f);
+            ui::updateAnchoredPosition(m_coinToggle, Anchor::Top, ccp(coinLeft + boxW * 0.5f, kCoinY));
+            ui::updateAnchoredPosition(m_coinLabel, Anchor::Top, ccp(coinLeft + boxW + gap, kCoinY));
+            if (showTraj) {
+                const float trajLeft = coinLeft + wCoin + midGap;
+                ui::updateAnchoredPosition(m_trajToggle, Anchor::Top, ccp(trajLeft + boxW * 0.5f, kCoinY));
+                ui::updateAnchoredPosition(m_trajLabel, Anchor::Top, ccp(trajLeft + boxW + gap, kCoinY));
+            }
+        }
+
+        m_optBtn->setVisible(isSolve || isReplay || isCount);
+        m_optBtn->setEnabled(isSolve || isReplay || isCount);
         m_note->setVisible(bot);
         // The one line for what Options changed.
         const std::string rng = rangeSummary();
+        const std::string crng = countRangeSummary();
         const bool warnSearch = m_glitch != UI_GLITCH_OFF || !m_secSolve || m_search != UI_SEARCH_DP;
         const bool optChanged = warnSearch || !rng.empty();
-        {
+        const bool countOptChanged = !crng.empty();
+        if (isCount) {
+            if (countOptChanged) {
+                m_optNote->setString(("Count range: " + crng + ".").c_str());
+                ui::limitNodeWidth(m_optNote, kW - 60.f, .55f, .3f);
+                m_optNote->setColor(kWarnYellow);
+            }
+        } else {
             std::string t;
             auto add = [&](const std::string& part) { t += (t.empty() ? "" : ", ") + part; };
             if (m_glitch != UI_GLITCH_OFF) add(std::string("Avoid glitches: ") + uiGlitchName(m_glitch));
@@ -1326,28 +1969,29 @@ protected:
         }
         // Saying so here, rather than letting the session find out after the level has loaded,
         // is the point of asking before the level starts.
-        const bool ok = m_mode != UI_MODE_REPLAY || hasSolution();
+        const bool solved = hasSolution();
+        const bool ok = (!isReplay && !isCount) || solved;
         // A level that draws on the game's random numbers is solved and replayed with them fixed
         // (rngfix): said here, so a replay outside the mod that goes differently is no surprise.
         // Above it, what the model cannot express (red) and, on a custom level, objects from 2.0 on
-        // (yellow) -- for a level with no stored solution for the Coins choice. One that has one
+        // (yellow) -- for a level with no stored solution for the selected choice. One that has one
         // was solvable; Solve then says only when another version solved it. The ones shown stack
         // up from the bot note, red on top.
-        const bool solved = hasSolution();
-        const std::string older = (m_mode == UI_MODE_SOLVE && solved) ? olderSolve(m_coins)
-                                                                      : std::string();
+        const std::string older = (isSolve && solved) ? olderSolve(curProfile, curCoins)
+                                                      : std::string();
         if (!older.empty()) {
             m_versionNote->setString(("Solved with " + older + ". Solving it again with "
                                       + modVersion() + " may not succeed.").c_str());
             ui::limitNodeWidth(m_versionNote, kW - 30.f, .55f, .3f);
         }
         float y = kNoteY;
-        const bool optShown = bot && m_mode == UI_MODE_SOLVE && optChanged;
+        const bool showOptLine = (isSolve && optChanged) || (isCount && countOptChanged);
+        const bool optShown = bot && showOptLine;
         m_optInfo->setVisible(optShown);
         m_optInfo->setEnabled(optShown);
         for (auto [label, show] :
              {std::pair{m_rngNote, m_facts.random},
-              std::pair{m_optNote, m_mode == UI_MODE_SOLVE && optChanged},
+              std::pair{m_optNote, showOptLine},
               std::pair{m_versionNote, !older.empty()},
               std::pair{m_yellowNote, !solved && m_facts.newer && !m_facts.official},
               std::pair{m_attemptNote, !solved && m_facts.attempts},
@@ -1362,19 +2006,19 @@ protected:
                                                cocos2d::CCPoint(ui::scaledContentWidth(label) / 2.f + 12.f, y));
             }
         }
-        m_desc->setString(ok ? describe(m_mode, m_coins)
-                             : (m_coins ? "No stored coin solution for this level yet.\n"
-                                          "Solve it with Coins on first."
-                                        : "No stored solution for this level yet.\n"
-                                          "Solve it first."));
+        m_desc->setString(ok ? describe(m_mode, curCoins)
+                             : (curCoins ? "No stored coin solution for this level yet.\n"
+                                           "Solve it with Coins on first."
+                                         : "No stored solution for this level yet.\n"
+                                           "Solve it first."));
         m_desc->setColor(ok ? kWhite : kRefused);
         m_startBtn->setEnabled(ok);
         m_startSpr->setColor(ok ? kWhite : kDim);
-        const bool isReplay = (m_mode == UI_MODE_REPLAY);
         m_exportBtn->setVisible(isReplay);
         if (isReplay) {
             std::vector<InputCmd> plan;
-            const bool canExport = loadInputsFile(uiSolutionPath(m_levelId, m_coins), plan, true);
+            const std::string solPath = uiSolutionPath(m_levelId, m_replayCoins, m_replayProfile);
+            const bool canExport = loadInputsFile(solPath, plan, true);
             m_exportBtn->setEnabled(canExport);
             m_exportSpr->setColor(canExport ? kWhite : kDim);
             if (m_replayStats) {
@@ -1382,44 +2026,151 @@ protected:
                 if (canExport) {
                     const auto st = gdsolver::macro::computePlanStats(plan);
                     std::string line = gdsolver::macro::formatPlanStats(st);
-                    const SolutionRange sr = readSolutionRange(uiSolutionPath(m_levelId, m_coins));
-                    if (sr.active) {
-                        if (sr.earlyExit) {
-                            char buf[40];
-                            std::snprintf(buf, sizeof(buf), " | Partial (%.0f%%)", sr.stopPct);
-                            line += buf;
-                        } else if (sr.partial) {
-                            line += " | Range";
-                        }
-                    }
+                    line += formatReplayRangeStat(readSolutionRange(solPath));
                     m_replayStats->setString(line.c_str());
-                    ui::limitNodeWidth(m_replayStats, kW - 30.f, .55f, .3f);
+                    ui::limitNodeWidth(m_replayStats, kW - 28.f, .52f, .28f);
                 }
             }
         } else {
             m_exportBtn->setEnabled(false);
             if (m_replayStats) m_replayStats->setVisible(false);
         }
-        const bool isSolve = (m_mode == UI_MODE_SOLVE);
+
+        // Count tab: Hardness / Precision summary + Replay Count button
+        const cocos2d::ccColor3B kBlueBtn{75, 165, 255};
+        if (m_replayCountBtn) m_replayCountBtn->setVisible(isCount);
+        if (m_countStats) m_countStats->setVisible(isCount);
+        if (m_hardnessBar) {
+            m_hardnessBar->setVisible(false);
+            m_hardnessBar->clear();
+        }
+        if (isCount) {
+            const std::string countSol = uiSolutionPath(m_levelId, m_countCoins, m_countProfile);
+            framecount::CountSummary cs;
+            const bool hasCount = hasSolutionFor(m_countProfile, m_countCoins)
+                               && framecount::readCountSummary(countSol, cs);
+            if (m_replayCountBtn && m_replayCountSpr) {
+                m_replayCountBtn->setEnabled(hasCount);
+                m_replayCountSpr->updateBGImage(hasCount ? "GJ_button_02.png" : "GJ_button_04.png");
+                if (m_replayCountSpr->m_BGSprite) m_replayCountSpr->m_BGSprite->setColor(hasCount ? kWhite : kDim);
+                if (m_replayCountSpr->m_label) m_replayCountSpr->m_label->setColor(hasCount ? kWhite : kDim);
+            }
+            if (m_countStats) {
+                if (!solved) {
+                    m_countStats->setString("Solve a preset first to count frame windows.");
+                    m_countStats->setColor(kDim);
+                } else if (!hasCount) {
+                    m_countStats->setString("Not counted yet - press Start to measure frame windows.");
+                    m_countStats->setColor({210, 220, 235});
+                } else {
+                    const int h = std::clamp(cs.hardness, 1, 10);
+                    const ccColor3B tierCol = (h <= 3) ? ccColor3B{110, 245, 130}
+                                            : (h <= 6) ? ccColor3B{255, 230, 85}
+                                            : (h <= 8) ? ccColor3B{255, 155, 65}
+                                                       : ccColor3B{255, 75, 75};
+                    char sBuf[180];
+                    const int b34 = cs.bins[3] + cs.bins[4];
+                    const int b510 = cs.bins[5] + cs.bins[6] + cs.bins[7] + cs.bins[8] + cs.bins[9] + cs.bins[10];
+                    const std::string rngTag = cs.rangePartial
+                        ? (" | " + formatRangeSpan(cs.rangeStartIdx, cs.rangeEndIdx))
+                        : std::string();
+                    std::snprintf(sBuf, sizeof(sBuf),
+                                  "Hardness: %d / 10  |  1f:%d  2f:%d  3-4f:%d  5-10f:%d%s%s",
+                                  h, cs.bins[1], cs.bins[2], b34, b510,
+                                  rngTag.c_str(),
+                                  cs.earlyExit ? " [Partial]" : "");
+                    m_countStats->setString(sBuf);
+                    m_countStats->setColor(tierCol);
+                    ui::limitNodeWidth(m_countStats, kW - 26.f, .52f, .28f);
+
+                    if (m_hardnessBar) {
+                        m_hardnessBar->setVisible(true);
+                        const float segW = 14.f, gapW = 3.f, barH = 5.5f;
+                        const float totalW = 10 * segW + 9 * gapW;
+                        const float x0 = -totalW * 0.5f;
+                        for (int s = 0; s < 10; ++s) {
+                            const float sx = x0 + s * (segW + gapW);
+                            const bool filled = (s < h);
+                            const ccColor4F c4 = !filled ? ccColor4F{0.25f, 0.25f, 0.28f, 0.7f}
+                                               : (h <= 3) ? ccColor4F{0.43f, 0.96f, 0.51f, 0.95f}
+                                               : (h <= 6) ? ccColor4F{1.f, 0.90f, 0.33f, 0.95f}
+                                               : (h <= 8) ? ccColor4F{1.f, 0.60f, 0.25f, 0.95f}
+                                                          : ccColor4F{1.f, 0.30f, 0.30f, 0.95f};
+                            CCPoint quad[4] = {
+                                ccp(sx, -barH * 0.5f),
+                                ccp(sx + segW, -barH * 0.5f),
+                                ccp(sx + segW, barH * 0.5f),
+                                ccp(sx, barH * 0.5f)
+                            };
+                            m_hardnessBar->drawPolygon(quad, 4, c4, 0.5f, {0.f, 0.f, 0.f, 0.4f});
+                        }
+                    }
+                }
+            }
+        } else if (m_replayCountBtn) {
+            m_replayCountBtn->setEnabled(false);
+        }
+
         if (m_profileDesc) {
-            m_profileDesc->setVisible(isSolve);
+            m_profileDesc->setVisible(isSolve || isCount);
             if (isSolve) {
                 m_profileDesc->setString(describeProfile(m_profile));
+                ui::limitNodeWidth(m_profileDesc, kW - 28.f, .54f, .28f);
+            } else if (isCount) {
+                m_profileDesc->setString("Gray: Solved  |  Blue: Counted  |  Green: Selected");
+                ui::limitNodeWidth(m_profileDesc, kW - 28.f, .52f, .28f);
             }
         }
         for (int p = 0; p < PROFILE_COUNT; ++p) {
-            if (m_profileBtn[p]) {
-                m_profileBtn[p]->setVisible(isSolve);
-                m_profileBtn[p]->setEnabled(isSolve);
-                if (m_profileSpr[p]) {
-                    m_profileSpr[p]->updateBGImage(p == m_profile ? "GJ_button_01.png" : "GJ_button_04.png");
-                }
+            if (!m_profileBtn[p] || !m_profileSpr[p]) continue;
+            m_profileBtn[p]->setVisible(bot);
+            if (isSolve) {
+                m_profileBtn[p]->setEnabled(true);
+                m_profileSpr[p]->updateBGImage(p == m_profile ? "GJ_button_01.png" : "GJ_button_04.png");
+                if (m_profileSpr[p]->m_BGSprite) m_profileSpr[p]->m_BGSprite->setColor(kWhite);
+                if (m_profileSpr[p]->m_label) m_profileSpr[p]->m_label->setColor(kWhite);
+            } else if (isReplay) {
+                const bool pSolved = presetHasAny(p);
+                const bool pSelected = pSolved && (p == m_replayProfile);
+                m_profileBtn[p]->setEnabled(pSolved);
+                // Green = selected preset, Bright Gray = other solved preset, Dim Gray = unsolved.
+                m_profileSpr[p]->updateBGImage(pSelected ? "GJ_button_01.png" : "GJ_button_04.png");
+                const ccColor3B bgCol = !pSolved ? kDim : kWhite;
+                const ccColor3B lblCol = !pSolved ? kDim : kWhite;
+                if (m_profileSpr[p]->m_BGSprite) m_profileSpr[p]->m_BGSprite->setColor(bgCol);
+                if (m_profileSpr[p]->m_label) m_profileSpr[p]->m_label->setColor(lblCol);
+            } else if (isCount) {
+                const bool pSolved = presetHasAny(p);
+                const bool pSelected = pSolved && (p == m_countProfile);
+                const bool pCounted = hasCountFor(p, m_countCoins)
+                    || (!hasSolutionFor(p, m_countCoins) && presetHasAnyCount(p));
+                m_profileBtn[p]->setEnabled(pSolved);
+                // Green = selected, Blue = counted, Bright Gray = solved uncounted, Dim Gray = unsolved.
+                const char* bgTex = pSelected ? "GJ_button_01.png"
+                                  : (pSolved && pCounted) ? "GJ_button_02.png" : "GJ_button_04.png";
+                m_profileSpr[p]->updateBGImage(bgTex);
+                const ccColor3B col = !pSolved ? kDim : kWhite;
+                if (m_profileSpr[p]->m_BGSprite) m_profileSpr[p]->m_BGSprite->setColor(col);
+                if (m_profileSpr[p]->m_label) m_profileSpr[p]->m_label->setColor(col);
+            } else {
+                m_profileBtn[p]->setEnabled(false);
             }
         }
     }
 
     void onProfile(CCObject* sender) {
-        m_profile = static_cast<cocos2d::CCNode*>(sender)->getTag();
+        const int p = static_cast<cocos2d::CCNode*>(sender)->getTag();
+        if (m_mode == UI_MODE_REPLAY) {
+            if (!presetHasAny(p)) return;
+            m_replayProfile = p;
+            syncReplayCoinsForProfile();
+        } else if (m_mode == UI_MODE_FWCOUNT) {
+            if (!presetHasAny(p)) return;
+            m_countProfile = p;
+            syncCountCoinsForProfile();
+        } else {
+            m_profile = p;
+        }
         refresh();
     }
 
@@ -1429,16 +2180,37 @@ protected:
     }
 
     // CCMenuItemToggler calls its target BEFORE it flips its own state, so the state the press
-    // leads to is the opposite of what isToggled() says here.
+    // leads to is the opposite of what isToggled() says here; pass syncCoinWidget=false so
+    // refresh() does not pre-flip the button before CCMenuItemToggler::activate() toggles it.
     void onCoins(CCObject*) {
-        m_coins = !m_coinToggle->isToggled();
-        refresh();
+        const bool next = !m_coinToggle->isToggled();
+        if (m_mode == UI_MODE_REPLAY) m_replayCoins = next;
+        else if (m_mode == UI_MODE_FWCOUNT) m_countCoins = next;
+        else m_coins = next;
+        refresh(false, true);
+    }
+
+    void onTrajectory(CCObject*) {
+        const bool next = !m_trajToggle->isToggled();
+        if (m_mode == UI_MODE_REPLAY) {
+            m_replayTrajectory = next;
+            Mod::get()->setSavedValue<bool>("play-replay-trajectory", next);
+        } else {
+            m_countTrajectory = next;
+            Mod::get()->setSavedValue<bool>("play-count-trajectory", next);
+        }
+        refresh(true, false);
+    }
+
+    void onReplayCount(CCObject*) {
+        if (m_mode != UI_MODE_FWCOUNT || !hasCountFor(m_countProfile, m_countCoins)) return;
+        launchSession(true);
     }
 
     void onExportMacro(CCObject*) {
-        if (!hasSolution()) return;
+        if (m_mode != UI_MODE_REPLAY || !hasSolutionFor(m_replayProfile, m_replayCoins)) return;
         std::vector<InputCmd> plan;
-        const std::string path = uiSolutionPath(m_levelId, m_coins);
+        const std::string path = uiSolutionPath(m_levelId, m_replayCoins, m_replayProfile);
         if (!loadInputsFile(path, plan, true) || plan.empty()) {
             notify::show("No inputs in solution", geode::NotificationIcon::Error, 3.f);
             return;
@@ -1450,9 +2222,26 @@ protected:
             exportFolder = defFolder;
         }
 
+        const SolutionRange sr = readSolutionRange(path);
+        long long startFrameOffset = 0;
+        if (sr.partial && sr.startIdx >= 0) {
+            startFrameOffset = (sr.startFrame >= 0)
+                ? sr.startFrame
+                : estimateStartPosFrame(m_level, m_facts.official, sr.startIdx);
+        }
+        const long long frameOffset =
+            startFrameOffset + static_cast<long long>(Mod::get()->getSettingValue<int64_t>("export-frame-offset"));
+
+        std::string spSuffix;
+        if (sr.partial && (sr.startIdx >= 0 || sr.endIdx >= 0)) {
+            const std::string startPart = (sr.startIdx >= 0) ? std::to_string(sr.startIdx + 1) : "0%";
+            const std::string endPart = (sr.endIdx >= 0) ? std::to_string(sr.endIdx + 1) : "100%";
+            spSuffix = "-sp " + startPart + "-" + endPart;
+        }
+
         std::string outFilename;
         std::string outError;
-        const int coinsCount = m_coins ? m_facts.coins : 0;
+        const int coinsCount = m_replayCoins ? m_facts.coins : 0;
         const bool exported = gdsolver::macro::exportGdr2(
             std::filesystem::path(exportFolder),
             m_level->m_levelID.value(),
@@ -1461,12 +2250,14 @@ protected:
             plan,
             outFilename,
             outError,
-            static_cast<int>(Mod::get()->getSettingValue<int64_t>("export-frame-offset")),
-            m_coins
+            frameOffset,
+            m_replayCoins,
+            0,
+            uiProfileName(m_replayProfile),
+            spSuffix
         );
 
         if (exported) {
-            const SolutionRange sr = readSolutionRange(path);
             std::string extra;
             if (sr.earlyExit) extra = " (partial: stops before 100%)";
             else if (sr.partial) extra = " (partial range)";
@@ -1482,6 +2273,14 @@ protected:
 
     // The (i) beside the Options line: what each choice that is not the default costs.
     void onOptInfo(CCObject*) {
+        if (m_mode == UI_MODE_FWCOUNT) {
+            std::vector<std::string> v;
+            const std::string crng = countRangeSummary();
+            if (!crng.empty())
+                v.push_back("Partial range (" + crng + "): measures clicks and precision only between the chosen start and finish points.");
+            showInfo("Count options", v);
+            return;
+        }
         std::vector<std::string> v;
         if (m_glitch != UI_GLITCH_OFF)
             v.push_back(std::string("Avoid glitches, ") + uiGlitchName(m_glitch) + ": " + describeGlitch(m_glitch));
@@ -1496,9 +2295,51 @@ protected:
 
     // Options over the menu; its choices come back here as they are made.
     void onOptions(CCObject*) {
+        if (m_mode == UI_MODE_FWCOUNT) {
+            Ref<Popup> me = this;
+            if (auto* o = Options::createCount(
+                    m_countReleases,
+                    m_countDing,
+                    m_countMaxWin,
+                    m_countPartialRange,
+                    m_countStartPosIdx,
+                    m_countFinishPosIdx,
+                    m_facts.maxX,
+                    m_facts.startPosXs,
+                    m_levelId,
+                    m_level ? std::string(m_level->m_levelName) : std::string(),
+                    anyLevelCounts(),
+                    [me](bool rel, bool ding, int maxWin, bool partialRange, int startIdx, int finishIdx) {
+                        me->m_countReleases = rel;
+                        me->m_countDing = ding;
+                        me->m_countMaxWin = maxWin;
+                        me->m_countPartialRange = partialRange;
+                        me->m_countStartPosIdx = startIdx;
+                        me->m_countFinishPosIdx = finishIdx;
+                        Mod::get()->setSavedValue<bool>("play-count-releases", rel);
+                        Mod::get()->setSavedValue<bool>("play-count-ding", ding);
+                        Mod::get()->setSavedValue<int>("play-count-maxwin", maxWin);
+                        me->refresh();
+                    },
+                    [me]() { me->refresh(); })) {
+                o->show();
+            }
+            return;
+        }
         if (m_mode == UI_MODE_REPLAY) {
             Ref<Popup> me = this;
-            if (auto* o = Options::createReplay(m_replayStep, [me](bool on) { me->m_replayStep = on; })) o->show();
+            if (auto* o = Options::createReplay(
+                    m_replayStep,
+                    m_levelId,
+                    m_level ? std::string(m_level->m_levelName) : std::string(),
+                    anyPresetSolved(),
+                    [me](bool on) { me->m_replayStep = on; },
+                    [me]() {
+                        me->pickInitialReplaySelection();
+                        me->refresh();
+                    })) {
+                o->show();
+            }
             return;
         }
         if (m_mode != UI_MODE_SOLVE) return;
@@ -1521,15 +2362,39 @@ protected:
 
     void onStart(CCObject*) {
         if (!m_startBtn->isEnabled()) return;
+        launchSession(false);
+    }
+
+    void launchSession(bool replayCount) {
+        const bool chosenCoins = activeCoins();
+        const int chosenProfile = activeProfile();
         g_uiMode = m_mode;
-        g_uiCoins = m_coins;
+        g_uiCoins = chosenCoins;
+        g_uiCountReplay = (m_mode == UI_MODE_FWCOUNT) && replayCount;
+        g_uiCountReleases = m_countReleases;
+        g_uiCountDing = m_countDing;
+        g_uiCountMaxWin = m_countMaxWin;
+        g_uiCountTrajectory = m_countTrajectory;
+        g_uiReplayTrajectory = m_replayTrajectory;
+        const bool effectiveCountPartial = (m_mode == UI_MODE_FWCOUNT) && !replayCount
+                                        && m_countPartialRange && !m_facts.startPosXs.empty()
+                                        && (m_countStartPosIdx >= 0 || m_countFinishPosIdx >= 0);
+        g_uiCountPartialRange = effectiveCountPartial;
+        g_uiCountStartPosIdx = effectiveCountPartial ? m_countStartPosIdx : -1;
+        g_uiCountFinishPosIdx = effectiveCountPartial ? m_countFinishPosIdx : -1;
+        g_uiCountStartX = (effectiveCountPartial && m_countStartPosIdx >= 0
+                           && m_countStartPosIdx < (int)m_facts.startPosXs.size())
+                          ? m_facts.startPosXs[m_countStartPosIdx] : -1.f;
+        g_uiCountEndX = (effectiveCountPartial && m_countFinishPosIdx >= 0
+                         && m_countFinishPosIdx < (int)m_facts.startPosXs.size())
+                        ? m_facts.startPosXs[m_countFinishPosIdx] : -1.f;
         // Only a Solve asks; the choices themselves are kept for the next one either way.
         g_uiGlitchMode = m_mode == UI_MODE_SOLVE ? m_glitch : UI_GLITCH_OFF;
         g_uiGlitch = g_uiGlitchMode != UI_GLITCH_OFF;
         g_uiSecSolve = m_mode != UI_MODE_SOLVE || m_secSolve;
-        g_uiReplayStep = m_mode == UI_MODE_REPLAY && m_replayStep;
+        g_uiReplayStep = (m_mode == UI_MODE_REPLAY || g_uiCountReplay) && m_replayStep;
         g_uiSearch = m_mode == UI_MODE_SOLVE ? m_search : UI_SEARCH_DP;
-        g_uiProfile = (m_mode == UI_MODE_SOLVE) ? m_profile : PROFILE_NORMAL;
+        g_uiProfile = (m_mode == UI_MODE_NORMAL) ? PROFILE_NORMAL : chosenProfile;
         const bool effectivePartial = (m_mode == UI_MODE_SOLVE) && m_partialRange && !m_facts.startPosXs.empty()
                                    && (m_startPosIdx >= 0 || m_finishPosIdx >= 0);
         g_uiPartialRange = effectivePartial;
@@ -1540,9 +2405,8 @@ protected:
                         : -1.f;
         g_uiArmedLevel = m_level.data();
         Mod::get()->setSavedValue<int>("play-mode", m_mode);
-        if (m_facts.coins > 0) Mod::get()->setSavedValue<bool>("play-coins", m_coins);
-        if (m_mode == UI_MODE_REPLAY) Mod::get()->setSavedValue<bool>("play-replaystep", m_replayStep);
         if (m_mode == UI_MODE_SOLVE) {
+            if (m_facts.coins > 0) Mod::get()->setSavedValue<bool>("play-coins", m_coins);
             // The checkbox's old key keeps meaning "any glitch avoidance", for a downgrade.
             Mod::get()->setSavedValue<int>("play-glitch-mode", m_glitch);
             Mod::get()->setSavedValue<bool>("play-glitch", m_glitch != UI_GLITCH_OFF);
@@ -1550,15 +2414,25 @@ protected:
             Mod::get()->setSavedValue<int>("play-search", m_search);
             Mod::get()->setSavedValue<int>("play-profile", m_profile);
         }
+        if (m_mode == UI_MODE_FWCOUNT) {
+            Mod::get()->setSavedValue<bool>("play-count-releases", m_countReleases);
+            Mod::get()->setSavedValue<bool>("play-count-ding", m_countDing);
+            Mod::get()->setSavedValue<int>("play-count-maxwin", m_countMaxWin);
+            Mod::get()->setSavedValue<bool>("play-count-trajectory", m_countTrajectory);
+        }
+        if (m_mode == UI_MODE_REPLAY) {
+            Mod::get()->setSavedValue<bool>("play-replaystep", m_replayStep);
+            Mod::get()->setSavedValue<bool>("play-replay-trajectory", m_replayTrajectory);
+        }
         log::info("play menu: {} lv{}{}{}{}{}, profile {} ({} coins in the level)", uiModeName(m_mode),
                   m_levelId,
-                  (m_mode != UI_MODE_NORMAL && m_coins) ? " with coins" : "",
+                  (m_mode != UI_MODE_NORMAL && chosenCoins) ? " with coins" : "",
                   g_uiGlitch ? (std::string(" avoiding glitches (") + uiGlitchName(g_uiGlitchMode) + ")")
                              : std::string(),
                   g_uiSecSolve ? "" : ", no section search",
                   g_uiSearch != UI_SEARCH_DP ? std::string(", search ") + uiSearchName(g_uiSearch)
                                              : std::string(),
-                  uiProfileName(m_profile),
+                  uiProfileName(chosenProfile),
                   m_facts.coins);
         // Close first: the game's onPlay may open an alert of its own (no song, high object
         // count), and that alert must not end up underneath this popup.
@@ -1579,8 +2453,9 @@ protected:
 
     void keyDown(cocos2d::enumKeyCodes key, double p1) override {
         if (key == cocos2d::enumKeyCodes::KEY_Enter) { onStart(nullptr); return; }
-        if (key >= cocos2d::enumKeyCodes::KEY_One && key <= cocos2d::enumKeyCodes::KEY_Three) {
-            m_mode = (int)key - (int)cocos2d::enumKeyCodes::KEY_One;
+        if (key >= cocos2d::enumKeyCodes::KEY_One && key <= cocos2d::enumKeyCodes::KEY_Four) {
+            const int slot = (int)key - (int)cocos2d::enumKeyCodes::KEY_One;
+            m_mode = kTabOrder[slot];
             refresh();
             return;
         }
@@ -1986,7 +2861,7 @@ class $modify(PlayMenuPreview, MenuLayer) {
         if (kind == "info3") { playmenu::showInfo("Hold Play to open this menu", playmenu::holdPlayDetails()); return; }
         if (kind == "info4") { playmenu::showInfo("Fixed replay step", playmenu::replayStepDetails()); return; }
         if (kind == "optionsreplay") {
-            if (auto* o = playmenu::Options::createReplay(true, nullptr)) o->show();
+            if (auto* o = playmenu::Options::createReplay(true, g_cfg.levelId, "Preview", true, nullptr)) o->show();
             return;
         }
         if (kind == "options") {

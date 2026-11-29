@@ -38,15 +38,35 @@ inline void uiSessionBase(int levelId) {
     g_cfg.delaySec = 0.f;
 }
 
-// The stored solution Replay plays for a level: the plain one, or with Coins on the coin one.
-// The play menu asks the same question before offering Replay, so both read it from here.
-inline std::string uiSolutionPath(int levelId, bool coins) {
-    return std::string(DATA_DIR) + "/solution_lv" + std::to_string(levelId)
-           + (coins ? "_coins.txt" : "_dp.txt");
+// The stored solution Replay plays for a level: keyed by (levelId, profile, coins).
+// Defined in config.hpp so all mod headers share the same path builder.
+inline std::string uiSolutionPath(GJGameLevel* level, bool coins, int profile = PROFILE_NORMAL) {
+    return uiSolutionPath(levelKeyId(level), coins, profile);
 }
 
-inline std::string uiSolutionPath(GJGameLevel* level, bool coins) {
-    return uiSolutionPath(levelKeyId(level), coins);
+// Removes all saved solutions, iteration maps, and sidecar files (.ver, .range, .groups.txt, etc.)
+// across every preset and coins variant for the given level.
+inline int deleteLevelSolves(int levelId) {
+    const std::string solPrefix = "solution_lv" + std::to_string(levelId) + "_";
+    const std::string mapPrefix = "itermap_lv" + std::to_string(levelId);
+    int removed = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(DATA_DIR, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string fname = entry.path().filename().string();
+        const bool isSol = (fname.rfind(solPrefix, 0) == 0);
+        const bool isMap = (fname.rfind(mapPrefix, 0) == 0)
+            && fname.size() > mapPrefix.size()
+            && (fname[mapPrefix.size()] == '_' || fname[mapPrefix.size()] == '.');
+        if (isSol || isMap) {
+            if (std::filesystem::remove(entry.path(), ec)) ++removed;
+        }
+    }
+    return removed;
+}
+
+inline int deleteLevelCounts(int levelId) {
+    return framecount::deleteLevelCounts(std::string(DATA_DIR), levelId);
 }
 
 inline bool uiConfigureSession(int levelId) {
@@ -154,8 +174,80 @@ inline bool uiConfigureSession(int levelId) {
                   g_uiCoins ? " with coins" : "", g_uiGlitch ? " avoiding glitches" : "",
                   g_uiGlitchMode >= UI_GLITCH_WAVE ? " (wave behaviour)" : "",
                   g_uiSecSolve ? "" : ", no section search", g_cfg.dpSearch);
+    } else if (g_uiMode == UI_MODE_FWCOUNT) {
+        const std::string name = uiSolutionPath(levelId, g_uiCoins, g_uiProfile);
+        std::vector<InputCmd> plan;
+        if (!loadInputsFile(name, plan)) {
+            notify::show("gdsolver: no solution file for this preset", NotificationIcon::Warning, 4.f);
+            return false;
+        }
+        framecount::CountFile countFile;
+        if (g_uiCountReplay && !framecount::readCountFile(name, countFile)) {
+            notify::show("gdsolver: no saved frame count for this preset", NotificationIcon::Warning, 4.f);
+            return false;
+        }
+        const SolutionRange sr = readSolutionRange(name);
+        int cStartIdx = (!g_uiCountReplay && g_uiCountPartialRange) ? g_uiCountStartPosIdx : -1;
+        int cEndIdx = (!g_uiCountReplay && g_uiCountPartialRange) ? g_uiCountFinishPosIdx : -1;
+        float cStartX = (!g_uiCountReplay && g_uiCountPartialRange) ? g_uiCountStartX : -1.f;
+        float cEndX = (!g_uiCountReplay && g_uiCountPartialRange) ? g_uiCountEndX : -1.f;
+        if (!g_uiCountReplay && sr.partial) {
+            if (sr.startX > 0.f && cStartX > 0.f && cStartX < sr.startX - 2.f) {
+                notify::show("gdsolver: Count Start SP is before this solution's start", NotificationIcon::Warning, 4.f);
+                return false;
+            }
+            if (sr.endX > 0.f && cStartX > 0.f && cStartX >= sr.endX - 1.f) {
+                notify::show("gdsolver: Count Start SP is past this solution's finish", NotificationIcon::Warning, 4.f);
+                return false;
+            }
+            if (sr.startX > 0.f && cEndX > 0.f && cEndX <= sr.startX + 1.f) {
+                notify::show("gdsolver: Count Finish SP is before this solution's start", NotificationIcon::Warning, 4.f);
+                return false;
+            }
+            if (sr.endX > 0.f && cEndX > sr.endX) {
+                cEndX = sr.endX;
+                cEndIdx = sr.endIdx;
+            }
+        }
+        uiSessionBase(levelId);
+        loadInputsFile(name, plan);
+        g_cfg.inputs = std::move(plan);
+        g_cfg.solveProfile = g_uiProfile;
+        if (sr.active) {
+            if (sr.partial) {
+                g_cfg.partialRange = true;
+                g_cfg.startPosIdx = sr.startIdx;
+            }
+            if (sr.endX > 0.f) g_cfg.goalStopX = sr.endX;
+        }
+        if (g_uiCoins) {
+            g_cfg.coinMode = true;
+            g_cfg.coinFiles = true;
+        }
+        if (g_uiCountReplay) {
+            g_cfg.maxAttempts = 1;
+            g_replayStep = g_replayStepCfg >= 0 ? g_replayStepCfg : (g_uiReplayStep ? 60 : 0);
+            if (g_frameCountViewHook) {
+                g_frameCountViewHook(levelId, name, countFile, g_uiCountMaxWin, g_uiCountDing);
+            }
+            log::info("panel: replay count lv{} ({}) from {}", levelId, uiProfileName(g_cfg.solveProfile), name);
+        } else {
+            g_cfg.maxAttempts = 1000000;
+            g_cfg.fastdt = 1.f / 60.f;
+            g_cfg.fastloops = 1800;
+            g_cfg.frameBudgetMs = 25.0;
+            g_renderOff = true;
+            g_cfg.skipRender = true;
+            g_realtimeOverride = false;
+            if (g_frameCountStartHook) {
+                g_frameCountStartHook(levelId, name, g_cfg.inputs, g_uiCountReleases, g_uiCountMaxWin, g_uiCountDing,
+                                      cStartIdx, cEndIdx, cStartX, cEndX);
+            }
+            log::info("panel: count lv{} ({}) from {} (range startIdx={} endIdx={})",
+                      levelId, uiProfileName(g_cfg.solveProfile), name, cStartIdx, cEndIdx);
+        }
     } else {
-        const std::string name = uiSolutionPath(levelId, g_uiCoins);
+        const std::string name = uiSolutionPath(levelId, g_uiCoins, g_uiProfile);
         std::vector<InputCmd> plan;
         if (!loadInputsFile(name, plan)) {
             // Say so on screen as well: silently falling back to normal play looks exactly
@@ -174,6 +266,7 @@ inline bool uiConfigureSession(int levelId) {
         loadInputsFile(name, plan);   // again: the session base cleared the attempt sequence the first read set
         g_cfg.inputs = std::move(plan);
         g_cfg.maxAttempts = 1;
+        g_cfg.solveProfile = g_uiProfile;
         const SolutionRange sr = readSolutionRange(name);
         if (sr.active) {
             if (sr.partial) {
@@ -190,8 +283,10 @@ inline bool uiConfigureSession(int levelId) {
             g_cfg.coinMode = true;
             g_cfg.coinFiles = true;
         }
+        g_replayHideItermap = !g_uiReplayTrajectory;
         g_replayStep = g_replayStepCfg >= 0 ? g_replayStepCfg : (g_uiReplayStep ? 60 : 0);
-        log::info("panel: replay lv{} from {}{}", levelId, name, g_replayStep > 0 ? ", fixed replay step 1/" + std::to_string(g_replayStep) + " s" : std::string());
+        log::info("panel: replay lv{} ({}) from {}{}", levelId, uiProfileName(g_cfg.solveProfile), name,
+                  g_replayStep > 0 ? ", fixed replay step 1/" + std::to_string(g_replayStep) + " s" : std::string());
     }
     openFiles();
     stallwatch::start();   // so that on a stall we can say "where"

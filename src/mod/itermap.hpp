@@ -32,6 +32,9 @@
 #include "mod/config.hpp"
 
 namespace p1 {
+inline bool (*g_frameCountCountingHook)() = nullptr;
+inline bool (*g_frameCountHideItermapHook)() = nullptr;
+inline bool g_replayHideItermap = false;
 namespace itermap {
 
 // The two sides of this file run on different threads: the fixup recorder is part of the solver
@@ -190,9 +193,12 @@ inline bool mapWanted() { return g_mapPref >= 0 ? g_mapPref != 0 : botDriving();
 // grinds instead of only in the file afterwards. What must not happen while solving is the map
 // READING a file over a run that is writing one, and that is ensureLoaded's job, not this one.
 inline bool barVisible() {
+    if (g_frameCountCountingHook && g_frameCountCountingHook()) return false;
     return g_hudOn && !g_overlayHidden && botDriving() && !showingSolve();
 }
 inline bool mapVisible() {
+    if (g_frameCountHideItermapHook && g_frameCountHideItermapHook()) return false;
+    if (g_replayHideItermap) return false;
     return mapWanted() && g_hudOn && !g_overlayHidden && botDriving();
 }
 // Either of them is enough to draw the strip: it carries the map's histogram as well as the
@@ -556,12 +562,10 @@ inline void recordLiveStep(float x1, float y1, float x2, float y2, bool p2Active
 // ---- the file ----
 
 inline std::string pathFor(int levelId) {
-    char name[64];
-    // A coin session's map goes beside its coin solution (Config::coinFiles), so replaying the
-    // plain solution never draws the coin run's rounds, or the other way round.
-    snprintf(name, sizeof(name),
-             g_cfg.coinFiles ? "/itermap_lv%d_coins.txt" : "/itermap_lv%d.txt", levelId);
-    return std::string(DATA_DIR) + name;
+    // Each preset and coin choice keeps its own iteration map alongside its solution file.
+    return std::string(DATA_DIR) + "/itermap_lv" + std::to_string(levelId)
+           + uiProfileFileTag(g_cfg.solveProfile)
+           + (g_cfg.coinFiles ? "_coins.txt" : ".txt");
 }
 
 // Whether there is anything to save, load or draw. A TAIL COUNTS: a level cleared on the first

@@ -1,6 +1,7 @@
 #pragma once
 // Census of live effect nodes and sweeping of leaked circle waves (fast-mode hygiene).
 #include "mod/itermap.hpp"
+#include "mod/frame_counter_math.hpp"
 
 namespace p1 {
 
@@ -101,17 +102,36 @@ inline void logVisitCrashSwallowed() {
 inline constexpr int UI_MODE_NORMAL = 0;   // the game as it is; the mod only watches
 inline constexpr int UI_MODE_REPLAY = 1;   // replay a stored solution file for this level
 inline constexpr int UI_MODE_SOLVE = 2;    // solve the level in-process, then replay the result
-inline constexpr int UI_MODE_COUNT = 3;
+inline constexpr int UI_MODE_FWCOUNT = 3;  // count per-input frame windows or replay a saved count
+inline constexpr int UI_MODE_COUNT = 4;
 
 inline const char* uiModeName(int m) {
     switch (m) {
         case UI_MODE_REPLAY: return "Replay";
         case UI_MODE_SOLVE: return "Solve";
+        case UI_MODE_FWCOUNT: return "Count";
         default: return "Normal";
     }
 }
 
 inline int g_uiMode = UI_MODE_NORMAL;
+inline bool g_uiCountReplay = false;       // Count tab: true = 1x showcase replay, false = live counting pass
+inline bool g_uiCountReleases = false;     // Count Options: also count release windows
+inline bool g_uiCountDing = true;          // Count Options: play pitch-shifted ding SFX on counted clicks
+inline int g_uiCountMaxWin = 10;           // Count Options: max counted window for HUD / precision / ding (5..15)
+inline bool g_uiCountTrajectory = false;   // Count tab: show trajectory/itermap during Replay Count (default off)
+inline bool g_uiReplayTrajectory = true;   // Replay tab: show trajectory/itermap during Replay (default on)
+inline bool g_uiCountPartialRange = false;
+inline int g_uiCountStartPosIdx = -1;
+inline int g_uiCountFinishPosIdx = -1;
+inline float g_uiCountStartX = -1.f;
+inline float g_uiCountEndX = -1.f;
+
+inline void (*g_frameCountResetHook)() = nullptr;
+inline bool (*g_frameCountStartHook)(int, const std::string&, const std::vector<InputCmd>&, bool, int, bool, int, int, float, float) = nullptr;
+inline bool (*g_frameCountViewHook)(int, const std::string&, const framecount::CountFile&, int, bool) = nullptr;
+inline bool (*g_frameCountViewingHook)() = nullptr;
+inline void (*g_frameCountAbortHook)() = nullptr;
 // ...and the menu's second switch, shown only in Replay and Solve: whether that session is about
 // the level's coins. Solve then routes for every coin as well as the end (cfg coinroute), and
 // Replay plays the coin solution rather than the plain one. The two kinds of solution are kept in

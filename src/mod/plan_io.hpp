@@ -127,6 +127,8 @@ inline void resetSessionState() {
     // either way -- a search ends its own session -- so it is dropped here rather than left for
     // the next one to resume into a level it never ran in.
     secsolve::reset();
+    if (g_frameCountResetHook) g_frameCountResetHook();
+    g_replayHideItermap = false;
     // The HUD's progress numbers. g_hudVerifiedX is a running maximum (onDeath only ever raises
     // it) and nothing lowered it again, so a second solve in the same process opened showing the
     // PREVIOUS level's deepest x measured against the NEW level's length. Measured (2026-08-24):
@@ -328,6 +330,7 @@ struct SolutionRange {
     float startX = 0.f;
     float endX = -1.f;
     float stopPct = 0.f;
+    long long startFrame = -1;
 };
 inline std::string solutionRangePath(const std::string& solutionPath) { return solutionPath + ".range"; }
 inline void writeSolutionRange(const std::string& solutionPath, const SolutionRange& r) {
@@ -339,7 +342,8 @@ inline void writeSolutionRange(const std::string& solutionPath, const SolutionRa
     std::ofstream f(solutionRangePath(solutionPath), std::ios::trunc);
     if (!f) return;
     f << (r.partial ? 1 : 0) << "," << (r.earlyExit ? 1 : 0) << ","
-      << r.startIdx << "," << r.endIdx << "," << r.startX << "," << r.endX << "," << r.stopPct << "\n";
+      << r.startIdx << "," << r.endIdx << "," << r.startX << "," << r.endX << "," << r.stopPct
+      << "," << r.startFrame << "\n";
 }
 inline SolutionRange readSolutionRange(const std::string& solutionPath) {
     SolutionRange r;
@@ -347,8 +351,9 @@ inline SolutionRange readSolutionRange(const std::string& solutionPath) {
     std::string ln;
     if (!f || !std::getline(f, ln)) return r;
     int part = 0, early = 0;
-    if (sscanf(ln.c_str(), "%d,%d,%d,%d,%f,%f,%f",
-               &part, &early, &r.startIdx, &r.endIdx, &r.startX, &r.endX, &r.stopPct) >= 6) {
+    if (sscanf(ln.c_str(), "%d,%d,%d,%d,%f,%f,%f,%lld",
+               &part, &early, &r.startIdx, &r.endIdx, &r.startX, &r.endX, &r.stopPct,
+               &r.startFrame) >= 6) {
         r.partial = (part != 0);
         r.earlyExit = (early != 0);
         r.active = r.partial || r.earlyExit;

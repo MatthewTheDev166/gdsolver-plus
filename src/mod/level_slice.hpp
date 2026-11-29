@@ -76,6 +76,7 @@ inline long long g_ownWall = -1;         // ...when that check found it the leve
 inline long long g_giveUpCopyAt = -1;    // the wall a give-up last went on on a fresh copy from
 inline int g_wallChecks = 0;
 inline bool g_swapInit = false;          // the PlayLayer being built is one of our swaps
+inline uint64_t g_swapSeq = 0;           // bumped per swapTo() / reset() so a newer swap cancels stale queued swaps
 inline size_t g_keptNow = 0;             // objects in the level being played
 inline int g_verifies = 0;               // plans flown on the level itself
 inline int g_heldType = -1;              // a copy's own type while it builds as its level (below)
@@ -153,6 +154,7 @@ inline void reset() {
     g_giveUpCopyAt = -1;
     g_wallChecks = 0;
     g_swapInit = false;
+    ++g_swapSeq;
     g_keptNow = 0;
     g_verifies = 0;
     g_levelUid.clear();
@@ -417,16 +419,17 @@ inline const char* sceneBusy() {
     return nullptr;
 }
 
-inline void swapWhenClear(geode::Ref<GJGameLevel> keep, int frames, std::string waitedFor = {},
+inline void swapWhenClear(geode::Ref<GJGameLevel> keep, uint64_t seq, int frames,
+                          std::string waitedFor = {},
                           std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now()) {
-    geode::Loader::get()->queueInMainThread([keep, frames, waitedFor, since] {
-        if (!g_started || g_sessionOver) return;   // the session ended in the meantime
+    geode::Loader::get()->queueInMainThread([keep, seq, frames, waitedFor, since] {
+        if (!g_started || g_sessionOver || seq != g_swapSeq) return;   // superseded or session ended
         const char* busy = sceneBusy();
         if (frames == 0) phase::begin("waiting for the scene");   // ended where the scene is swapped
         std::string seen = waitedFor;
         if (busy && seen.find(busy) == std::string::npos) seen += std::string(seen.empty() ? "" : ", ") + busy;
         if (busy && std::chrono::steady_clock::now() - since < kSwapWait) {
-            swapWhenClear(keep, frames + 1, seen, since);
+            swapWhenClear(keep, seq, frames + 1, seen, since);
             return;
         }
         writeResult(busy ? "slice: the scene was still changing after " + std::to_string(frames)
@@ -459,7 +462,7 @@ inline void swapTo(GJGameLevel* level, size_t objects) {
     forgetLayer();
     g_paused = true;
     g_keptNow = objects;
-    swapWhenClear(geode::Ref<GJGameLevel>(level), 0);
+    swapWhenClear(geode::Ref<GJGameLevel>(level), ++g_swapSeq, 0);
 }
 
 inline std::string whyLine(const slice::Cut& c) {

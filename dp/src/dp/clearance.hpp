@@ -392,76 +392,56 @@ inline bool obstacleAhead(const std::vector<const Obj*>& near, const std::vector
     return false;
 }
 
+inline bool isAxisSolid(const Obj& o) {
+    if (o.type != 0 || o.slope) return false;
+    if (!o.oriented) return true;
+    const double r = std::fmod(std::fabs(o.rot), 90.0);
+    return r < 1e-2 || r > 89.99;
+}
+
 // Horizontal distance from player's leading face to the nearest hazard or blocking solid wall ahead.
 inline double distanceToObstacleAhead(const std::vector<const Obj*>& near,
                                       const std::vector<const Obj*>& slps,
                                       double px, double py, double half,
-                                      double maxLookahead, bool rev = false) {
+                                      double maxLookahead, bool rev = false,
+                                      bool flip = false) {
     double bestDist = 1e9;
-    if (!rev) {
-        const double front = px + half;
-        for (const Obj* o : near) {
-            if (o->type == 2 || o->type == 47 || o->slopeHazard) {
-                const double hw = (o->radius > 0.0 ? o->radius : o->hw);
-                const double hh = (o->radius > 0.0 ? o->radius : o->hh);
-                const double oLeft = o->cx - hw;
-                const double dx = oLeft - front;
-                if (dx >= -2.0 && dx < maxLookahead) {
-                    const double dy = std::fabs(py - o->cy);
-                    const double maxH = hh + half + 14.0;
-                    if (dy < maxH) bestDist = std::min(bestDist, std::max(0.0, dx));
-                }
-            } else if (o->type == 0 && !o->oneway && !o->slope && !o->oriented) {
-                const double oLeft = o->cx - o->hw;
-                const double dx = oLeft - front;
-                if (dx >= -2.0 && dx < maxLookahead) {
-                    const double dy = std::fabs(py - o->cy);
-                    const double maxH = o->hh + half - 2.0;
-                    if (dy < maxH) bestDist = std::min(bestDist, std::max(0.0, dx));
+    const double front = (!rev) ? (px + half) : (px - half);
+    const double contactY = (!flip) ? (py - half) : (py + half);
+    auto horizDist = [&](double oLeft, double oRight) -> double {
+        return (!rev) ? (oLeft - front) : (front - oRight);
+    };
+    auto hazOverlapsRunner = [&](double cy, double hh) -> bool {
+        const double oBot = cy - hh, oTop = cy + hh;
+        // Ignore hazards buried below the standing surface (e.g. pit spikes under a ledge gap)
+        // or floating harmlessly clear above the runner's head.
+        return (!flip) ? (oTop > contactY + 2.0 && oBot < py + half + 6.0)
+                       : (oBot < contactY - 2.0 && oTop > py - half - 6.0);
+    };
+
+    for (const Obj* o : near) {
+        if (o->type == 2 || o->type == 47 || o->slopeHazard) {
+            const double hw = (o->radius > 0.0 ? o->radius : o->hw);
+            const double hh = (o->radius > 0.0 ? o->radius : o->hh);
+            const double dx = horizDist(o->cx - hw, o->cx + hw);
+            if (dx >= -2.0 && dx < maxLookahead && hazOverlapsRunner(o->cy, hh)) {
+                bestDist = std::min(bestDist, std::max(0.0, dx));
+            }
+        } else if (isAxisSolid(*o) && !o->oneway) {
+            const double dx = horizDist(o->cx - o->hw, o->cx + o->hw);
+            if (dx >= -2.0 && dx < maxLookahead) {
+                const double dy = std::fabs(py - o->cy);
+                if (dy < o->hh + half - 2.0) {
+                    bestDist = std::min(bestDist, std::max(0.0, dx));
                 }
             }
         }
-        for (const Obj* o : slps) {
-            if (o->slopeHazard || o->type == 2) {
-                const double oLeft = o->cx - o->hw;
-                const double dx = oLeft - front;
-                if (dx >= -2.0 && dx < maxLookahead) {
-                    const double dy = std::fabs(py - o->cy);
-                    if (dy < o->hh + half + 14.0) bestDist = std::min(bestDist, std::max(0.0, dx));
-                }
-            }
-        }
-    } else {
-        const double front = px - half;
-        for (const Obj* o : near) {
-            if (o->type == 2 || o->type == 47 || o->slopeHazard) {
-                const double hw = (o->radius > 0.0 ? o->radius : o->hw);
-                const double hh = (o->radius > 0.0 ? o->radius : o->hh);
-                const double oRight = o->cx + hw;
-                const double dx = front - oRight;
-                if (dx >= -2.0 && dx < maxLookahead) {
-                    const double dy = std::fabs(py - o->cy);
-                    const double maxH = hh + half + 14.0;
-                    if (dy < maxH) bestDist = std::min(bestDist, std::max(0.0, dx));
-                }
-            } else if (o->type == 0 && !o->oneway && !o->slope && !o->oriented) {
-                const double oRight = o->cx + o->hw;
-                const double dx = front - oRight;
-                if (dx >= -2.0 && dx < maxLookahead) {
-                    const double dy = std::fabs(py - o->cy);
-                    const double maxH = o->hh + half - 2.0;
-                    if (dy < maxH) bestDist = std::min(bestDist, std::max(0.0, dx));
-                }
-            }
-        }
-        for (const Obj* o : slps) {
-            if (o->slopeHazard || o->type == 2) {
-                const double oRight = o->cx + o->hw;
-                const double dx = front - oRight;
-                if (dx >= -2.0 && dx < maxLookahead) {
-                    const double dy = std::fabs(py - o->cy);
-                    if (dy < o->hh + half + 14.0) bestDist = std::min(bestDist, std::max(0.0, dx));
-                }
+    }
+    for (const Obj* o : slps) {
+        if (o->slopeHazard || o->type == 2) {
+            const double dx = horizDist(o->cx - o->hw, o->cx + o->hw);
+            if (dx >= -2.0 && dx < maxLookahead && hazOverlapsRunner(o->cy, o->hh)) {
+                bestDist = std::min(bestDist, std::max(0.0, dx));
             }
         }
     }
@@ -549,7 +529,7 @@ inline double extendPlatformFwdEdge(const XSlice* nearSlice,
                                     double fwdEdge, double contactY,
                                     double limitX, bool rev, bool flip) {
     auto matchSurface = [&](const Obj& o) -> bool {
-        if (o.type != 0 || o.slope || o.oriented) return false;
+        if (!isAxisSolid(o)) return false;
         const double oSurfaceY = (!flip) ? (o.cy + o.hh) : (o.cy - o.hh);
         return std::fabs(oSurfaceY - contactY) <= 2.5;
     };
@@ -624,25 +604,31 @@ inline int groundJumpTimingPenalty(const std::vector<const Obj*>& near,
                                    double px, double py, double half, double sc,
                                    bool rev, bool flip,
                                    const XSlice* nearSlice = nullptr,
-                                   const Dynamics* dyn = nullptr) {
+                                   const Dynamics* dyn = nullptr,
+                                   double surfaceTol = 2.5) {
     int pen = 0;
     const double maxLookahead = 110.0 * sc;
-    const double distToObs = distanceToObstacleAhead(near, slps, px, py, half, maxLookahead, rev);
-    const double distToPad = distanceToPadAhead(pads, px, py, half, maxLookahead, rev, flip);
 
-    // Identify supporting platform (if standing on a solid object rather than world floor)
+    // Identify supporting (or immediately beneath when buffering) platform
     const Obj* plat = nullptr;
     const double contactY = (!flip) ? (py - half) : (py + half);
+    double platY = contactY;
+    double bestDrop = 1e9;
     for (const Obj* o : near) {
-        if (o->type != 0 || o->slope || o->oriented) continue;
+        if (!isAxisSolid(*o)) continue;
+        if (px < o->cx - o->hw - half || px > o->cx + o->hw + half) continue;
         const double oSurfaceY = (!flip) ? (o->cy + o->hh) : (o->cy - o->hh);
-        if (std::fabs(contactY - oSurfaceY) <= 2.5) {
-            if (px >= o->cx - o->hw - half && px <= o->cx + o->hw + half) {
-                plat = o;
-                break;
-            }
+        const double drop = (!flip) ? (contactY - oSurfaceY) : (oSurfaceY - contactY);
+        if (drop >= -2.5 && drop <= surfaceTol && std::fabs(drop) < bestDrop) {
+            bestDrop = std::fabs(drop);
+            plat = o;
+            platY = oSurfaceY;
         }
     }
+
+    const double effPy = (plat != nullptr) ? ((!flip) ? (platY + half) : (platY - half)) : py;
+    const double distToObs = distanceToObstacleAhead(near, slps, px, effPy, half, maxLookahead, rev, flip);
+    const double distToPad = distanceToPadAhead(pads, px, effPy, half, maxLookahead, rev, flip);
 
     const double gapLookahead = 220.0 * sc;
     double edgeDist = 1e9;
@@ -655,9 +641,9 @@ inline int groundJumpTimingPenalty(const std::vector<const Obj*>& near,
         while (extended && ++iters < 32) {
             extended = false;
             for (const Obj* o : near) {
-                if (o->type != 0 || o->slope || o->oriented) continue;
+                if (!isAxisSolid(*o)) continue;
                 const double oSurfaceY = (!flip) ? (o->cy + o->hh) : (o->cy - o->hh);
-                if (std::fabs(oSurfaceY - contactY) > 2.5) continue;
+                if (std::fabs(oSurfaceY - platY) > 2.5) continue;
                 if (!rev) {
                     const double oLeft = o->cx - o->hw;
                     const double oRight = o->cx + o->hw;
@@ -688,7 +674,7 @@ inline int groundJumpTimingPenalty(const std::vector<const Obj*>& near,
             const double curEdgeDist = (!rev) ? (fwdEdge - px) : (px - fwdEdge);
             if (curEdgeDist < gapLookahead) {
                 const double limitX = (!rev) ? (px + gapLookahead) : (px - gapLookahead);
-                fwdEdge = extendPlatformFwdEdge(nearSlice, dyn, fwdEdge, contactY, limitX, rev, flip);
+                fwdEdge = extendPlatformFwdEdge(nearSlice, dyn, fwdEdge, platY, limitX, rev, flip);
             }
         }
 
@@ -705,10 +691,26 @@ inline int groundJumpTimingPenalty(const std::vector<const Obj*>& near,
         }
     }
 
+    const uint32_t hash = ((uint32_t)std::floor(std::fabs(px) * 0.1) * 2654435761u);
+    auto obstacleTimingPen = [&](double dObs) -> int {
+        int p = 0;
+        const double humanCenter = 26.0 * sc;
+        if (dObs < 12.0 * sc) {
+            p += (int)std::lround((12.0 * sc - dObs) * 4.5) + 16;
+            if (dObs < 4.0 * sc) {
+                p += (int)std::lround((4.0 * sc - dObs) * 6.0) + 22;
+            }
+        } else if (dObs > 36.0 * sc) {
+            p += (int)std::lround((dObs - 36.0 * sc) * 3.5);
+        }
+        const double diff = std::fabs(dObs - humanCenter);
+        p += (int)std::lround(diff * diff * 0.055);
+        return p;
+    };
+
     // 2. Obstacle / Drop-off / Jump Pad Distance & Safe Human Centering Variation
     // A. Jump Pad on platform ahead (prioritize early vault over pad)
     if (distToPad + half < edgeDist && distToPad < distToObs && distToPad < 100.0 * sc) {
-        const uint32_t hash = ((uint32_t)std::floor(std::fabs(px) * 0.1) * 2654435761u);
         const double hashOffset = (double)(hash % 7) - 3.0; // [-3.0, +3.0] px
         const double padCenter = (34.0 + hashOffset) * sc;
 
@@ -724,59 +726,33 @@ inline int groundJumpTimingPenalty(const std::vector<const Obj*>& near,
     }
     // B. Obstacle on platform ahead (spike/wall sitting on this platform before the drop-off)
     else if (distToObs + half < edgeDist && distToObs < 100.0 * sc) {
-        const uint32_t hash = ((uint32_t)std::floor(std::fabs(px) * 0.1) * 2654435761u);
-        const double hashOffset = (double)(hash % 9) - 4.0; // [-4.0, +4.0] px
-        const double humanCenter = (28.0 + hashOffset) * sc;
-
-        if (distToObs > 42.0 * sc) {
-            const double excess = distToObs - 42.0 * sc;
-            pen += (int)std::lround(excess * 1.8);
-        } else if (distToObs < 8.0 * sc) {
-            const double deficit = 8.0 * sc - distToObs;
-            pen += (int)std::lround(deficit * 1.6);
-        }
-        const double diff = std::fabs(distToObs - humanCenter);
-        pen += (int)std::lround(diff * diff * 0.025);
+        pen += obstacleTimingPen(distToObs);
     }
     // C. Drop-off / Gap at the edge of the platform (no obstacle on platform)
     else if (plat != nullptr && edgeDist < gapLookahead) {
-        const uint32_t hash = ((uint32_t)std::floor(std::fabs(px) * 0.1) * 2654435761u);
-        const double hashOffset = (double)(hash % 7) - 3.0; // [-3.0, +3.0] px
-        // Natural human gap takeoff: center is ~14-20 px before the platform edge
-        const double gapCenter = (17.0 + hashOffset) * sc;
+        // Natural human gap takeoff: center at 17*sc before the platform edge
+        const double gapCenter = 17.0 * sc;
 
-        if (edgeDist < 10.0 * sc) {
+        if (edgeDist < 14.0 * sc) {
             // Late jump deficit penalty: player waited too long and is approaching/hanging off edge
-            const double deficit = 10.0 * sc - edgeDist;
-            pen += (int)std::lround(deficit * 3.0) + 14;
-            if (edgeDist < 2.0 * sc) {
+            const double deficit = 14.0 * sc - edgeDist;
+            pen += (int)std::lround(deficit * 7.5) + 24;
+            if (edgeDist < 7.0 * sc) {
                 // Severe penalty for last-pixel / mid-air hanging jumps: ensures penalty never drops to 0!
-                const double panic = 2.0 * sc - edgeDist;
-                pen += (int)std::lround(panic * 4.0) + 20;
+                const double panic = 7.0 * sc - edgeDist;
+                pen += (int)std::lround(panic * 10.0) + 45;
             }
-        } else if (edgeDist > 34.0 * sc) {
+        } else if (edgeDist > 25.0 * sc) {
             // Jumping too early before a gap wastes jump reach and risks falling into the pit
-            const double excess = edgeDist - 34.0 * sc;
-            pen += (int)std::lround(excess * 1.5);
+            const double excess = edgeDist - 25.0 * sc;
+            pen += (int)std::lround(excess * 5.0);
         }
         const double diff = std::fabs(edgeDist - gapCenter);
-        pen += (int)std::lround(diff * diff * 0.03);
+        pen += (int)std::lround(diff * diff * 0.08);
     }
     // D. Obstacle on world floor (plat == nullptr)
     else if (distToObs < 100.0 * sc) {
-        const uint32_t hash = ((uint32_t)std::floor(std::fabs(px) * 0.1) * 2654435761u);
-        const double hashOffset = (double)(hash % 9) - 4.0; // [-4.0, +4.0] px
-        const double humanCenter = (28.0 + hashOffset) * sc;
-
-        if (distToObs > 42.0 * sc) {
-            const double excess = distToObs - 42.0 * sc;
-            pen += (int)std::lround(excess * 1.8);
-        } else if (distToObs < 8.0 * sc) {
-            const double deficit = 8.0 * sc - distToObs;
-            pen += (int)std::lround(deficit * 1.6);
-        }
-        const double diff = std::fabs(distToObs - humanCenter);
-        pen += (int)std::lround(diff * diff * 0.025);
+        pen += obstacleTimingPen(distToObs);
     }
 
     return pen;

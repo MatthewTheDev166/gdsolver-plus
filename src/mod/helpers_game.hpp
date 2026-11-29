@@ -34,6 +34,37 @@ inline int stopFollowerActions(GJBaseGameLayer* l) {
     return n;
 }
 
+// Stop any active GhostTrailEffect timers/actions on a layer leaving its scene (slice swap,
+// quit, editor exit). GhostTrailEffect::trailSnapshot runs on CCScheduler and reads raw
+// non-retaining pointers (m_iconSprite, m_playerObject); stopping trails here prevents a
+// scheduled snapshot from firing against a destroyed player sprite.
+inline int stopGhostTrails(GJBaseGameLayer* l) {
+    if (!l) return 0;
+    int n = 0;
+    for (PlayerObject* p : {l->m_player1, l->m_player2}) {
+        if (!p || !p->m_ghostTrail) continue;
+        p->toggleGhostEffect(GhostType::Disabled);
+        ++n;
+    }
+    if (l->m_objectLayer) {
+        std::vector<GhostTrailEffect*> trails;
+        if (auto* kids = l->m_objectLayer->getChildren()) {
+            for (auto* obj : geode::cocos::CCArrayExt<cocos2d::CCObject*>(kids)) {
+                if (auto* gt = geode::cast::typeinfo_cast<GhostTrailEffect*>(obj))
+                    trails.push_back(gt);
+            }
+        }
+        for (auto* gt : trails) {
+            gt->m_delegate = nullptr;
+            gt->unscheduleAllSelectors();
+            gt->stopAllActions();
+            gt->removeFromParentAndCleanup(true);
+            ++n;
+        }
+    }
+    return n;
+}
+
 // Declared in session_hotkeys.hpp (namespace p1), where probe:: is not in scope yet
 namespace p1 {
 inline void clearManualPause() {
@@ -72,6 +103,8 @@ constexpr float kPitchMax = 4.f;
 inline bool  g_silenced = false;     // the "solving / music=mute" stop has been issued
 inline bool  g_musicPaused = false;  // WE paused it (never fight a pause GD itself made)
 inline bool  g_pausedForSpeed = false; // ...and it was the speed, not a game pause, that did it
+inline bool  g_resetHold = false;    // suppress early startMusic during a heavy PlayLayer::resetLevel()
+inline bool  g_restartMusicAfterReset = false; // start/unpause music cleanly once resetLevel() finishes & unpauses
 inline float g_pitch = 1.f;          // the pitch currently applied to the music group
 inline float g_prevSyncSpeed = 1.f;  // last spectating speed seen by sync()
 inline bool  g_resyncAfterSpeed = false; // settle check after leaving high speed or speed-pause
@@ -106,6 +139,7 @@ inline bool silent() {
     // deaths, none of them on the timeline the song belongs to. Whether anybody is looking does
     // not make that audible (the note on g_secSearching in config.hpp).
     if (g_secSearching) return true;
+    if (g_frameCountCountingHook && g_frameCountCountingHook()) return true;
     if (g_dpShowSolution) return false;          // the showing is a replay in every sense
     if (g_cfg.dpSolve) return !renderingOn() || fastModeActive();
     return solvingNow();
@@ -119,13 +153,45 @@ inline bool silent() {
 // while the game ran on (a replay seeked from the panel or taken back from a speed above the pitch
 // ceiling, a song the seek held back), and without the offset the song came in that far behind the
 // picture. The Steam logs show it: "seeked to 59995ms (tick 14399)" is the tick alone.
+inline const void* g_songBaseLayer = nullptr;
+inline const void* g_songBaseStartPos = nullptr;
+inline long long g_songBaseMs = -1;
+
+// Record the track's millisecond timestamp at attempt tick 0 (GD's own PlayLayer::startMusic target),
+// so seeks during a StartPos replay stay synced instead of jumping back to 0:00.
+inline void noteStartMusicPos(PlayLayer* pl) {
+    if (!pl) return;
+    auto* fe = FMODAudioEngine::sharedEngine();
+    if (!fe) return;
+    long long baseMs = (long long)fe->getMusicTimeMS(0);
+    if (pl->m_startPosObject && baseMs <= 0) {
+        const double spSec = (double)pl->timeForPos(pl->m_startPosObject->getPosition(), 0, 0, true, 0);
+        if (spSec > 0.0 && std::isfinite(spSec)) {
+            const double s = pl->m_levelSettings ? (double)pl->m_levelSettings->m_songOffset : 0.0;
+            const long long lvlOff = s > 0.0 ? std::llround(s * 1000.0) : 0LL;
+            baseMs = std::llround(spSec * 1000.0) + lvlOff;
+        }
+    }
+    g_songBaseLayer = pl;
+    g_songBaseStartPos = pl->m_startPosObject;
+    g_songBaseMs = baseMs >= 0 ? baseMs : 0LL;
+}
+
 inline unsigned songOffsetMs() {
     auto* pl = PlayLayer::get();
     if (!pl || !pl->m_levelSettings) return 0;
     const double s = (double)pl->m_levelSettings->m_songOffset;
-    return s > 0.0 ? (unsigned)std::llround(s * 1000.0) : 0u;
+    const unsigned lvlOff = s > 0.0 ? (unsigned)std::llround(s * 1000.0) : 0u;
+    if (pl->m_startPosObject) {
+        if (g_songBaseLayer == pl && g_songBaseStartPos == pl->m_startPosObject && g_songBaseMs >= 0)
+            return (unsigned)g_songBaseMs;
+        const double spSec = (double)pl->timeForPos(pl->m_startPosObject->getPosition(), 0, 0, true, 0);
+        if (spSec > 0.0 && std::isfinite(spSec))
+            return (unsigned)std::llround(spSec * 1000.0) + lvlOff;
+    }
+    return lvlOff;
 }
-inline unsigned songPosMs() { return (unsigned)((double)g_tick * (1000.0 / 240.0)) + songOffsetMs(); }
+inline unsigned songPosMs() { return (unsigned)std::llround((double)g_tick * (1000.0 / 240.0)) + songOffsetMs(); }
 
 inline FMOD::ChannelGroup* musicGroup() {
     auto* fe = FMODAudioEngine::sharedEngine();
@@ -332,6 +398,11 @@ inline void neutral() {
     g_musicPaused = false;
     g_pausedForSpeed = false;
     g_silenced = false;
+    g_resetHold = false;
+    g_restartMusicAfterReset = false;
+    g_songBaseLayer = nullptr;
+    g_songBaseStartPos = nullptr;
+    g_songBaseMs = -1;
 }
 
 // One pass, called once per frame from the game layer's update. Everything is latched: the
@@ -351,6 +422,8 @@ inline void sync() {
             g_silenced = true;
             g_musicPaused = false;
             g_pitch = 1.f;
+            g_resetHold = false;
+            g_restartMusicAfterReset = false;
             fe->stopAllMusic(false);
             fe->stopAllEffects();
             log::info("audio: silent ({})", solvingNow() ? "solving"
@@ -530,6 +603,26 @@ inline void sync() {
             fe->setMusicTimeMS(songPosMs(), false, 0);
             log::info("audio: no song after the seek - started it at {}ms (tick {}, song offset {}ms)", songPosMs(),
                       (long long)g_tick, songOffsetMs());
+        }
+    }
+    // Start/unpause the song cleanly after a head resetLevel() (e.g. post-solve show, R, F7, ESC->Restart)
+    // once any PauseLayer has closed and slow object resetting is finished, avoiding multi-second desync.
+    if (g_restartMusicAfterReset && !wantPaused && !g_musicHeld) {
+        if (auto* pl = PlayLayer::get(); pl && !pl->m_isPaused) {
+            g_restartMusicAfterReset = false;
+            grp->setPaused(false);
+            unpauseChannels(grp);
+            g_musicPaused = false;
+            g_pausedForSpeed = false;
+            if (playingChannels(grp) == 0) pl->startMusic();
+            if (!pitchIs(grp, g_watchSpeed)) {
+                g_pitch = g_watchSpeed;
+                grp->setPitch(g_watchSpeed);
+            }
+            if (g_tick > 2) {
+                const unsigned baseMs = fe->getMusicTimeMS(0);
+                fe->setMusicTimeMS(baseMs + (unsigned)((double)g_tick * (1000.0 / 240.0)), false, 0);
+            }
         }
     }
     // LAST. Everything above has put the song where the game is; only now is it safe to be

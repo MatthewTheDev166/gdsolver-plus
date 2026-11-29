@@ -9839,8 +9839,10 @@ inline void onDeath(long long dt, float deathX) {
     snprintf(b, sizeof(b), "dpsolve: iter %d: death t=%lld x=%.1f (best t=%lld)",
              g_iter, dt, (double)deathX, g_bestDeath);
     writeResult(b);
-    // ...and the wave's behaviour comes back kWaveRelaxSpan px past the wall that dropped it.
-    if (g_waveRelaxed && g_waveRelaxedX >= 0.f && deathX > g_waveRelaxedX + kWaveRelaxSpan) {
+    // ...and the wave/glitch behaviour comes back kWaveRelaxSpan px past the wall that dropped it
+    // (including Human's --portaldodge stage when wavePulse == 0).
+    if ((g_waveRelaxed || g_glitchStage > 0) && g_waveRelaxedX >= 0.f
+        && deathX > g_waveRelaxedX + kWaveRelaxSpan) {
         g_waveRelaxed = false;
         g_glitchStage = 0;
         g_waveRelaxedX = -1.f;
@@ -11238,11 +11240,14 @@ inline void poll() {
         GJBaseGameLayer* l = g_pendingLayer;
         g_pendingLayer = nullptr;
         if (g_started && !g_sessionOver && g_cfg.dpSolve && PlayLayer::get() == l) start(l);
-        else
+        else {
+            g_dpSolving = false;
+            g_paused = false;
             writeResult(std::string("dpsolve: a queued start was dropped (started=")
                         + (g_started ? "1" : "0") + " over=" + (g_sessionOver ? "1" : "0")
                         + " solve=" + (g_cfg.dpSolve ? "1" : "0") + " sameLayer="
                         + (PlayLayer::get() == l ? "1" : "0") + ")");
+        }
     }
     // A no-death pass that is not getting to the end. It cannot die, so nothing else will stop
     // it: a player wedged against a wall runs the tick counter forever. The level's own length
@@ -11638,11 +11643,7 @@ inline bool savePartialAndQuit() {
     std::string toastMsg;
     bool savedOk = false;
     if (!partial.empty() && stopTick > 0) {
-        char name[128];
-        snprintf(name, sizeof(name),
-                 g_cfg.coinFiles ? "%s/solution_lv%d_coins.txt"
-                                 : "%s/solution_lv%d_dp.txt",
-                 DATA_DIR, g_cfg.levelId);
+        const std::string name = uiSolutionPath(g_cfg.levelId, g_cfg.coinFiles, g_cfg.solveProfile);
         if (writeInputsFile(name, partial)) {
             writeSolvedWith(name, Mod::get()->getVersion().toVString());
             float pct = 0.f;
@@ -11656,6 +11657,12 @@ inline bool savePartialAndQuit() {
             sr.startIdx = g_cfg.startPosIdx;
             sr.endIdx = g_uiGoalStopIdx;
             sr.startX = g_spawnRow.valid ? g_spawnRow.x : 0.f;
+            if (pl && sr.partial && sr.startIdx >= 0 && pl->m_startPosObject) {
+                if (sr.startX <= 0.f) sr.startX = pl->m_startPosObject->getPositionX();
+                const double spSec = (double)pl->timeForPos(pl->m_startPosObject->getPosition(), 0, 0, false, 0);
+                if (spSec >= 0.0 && std::isfinite(spSec))
+                    sr.startFrame = (long long)std::llround(spSec * 240.0);
+            }
             sr.endX = tookLiveFlight
                 ? ((g_cfg.goalStopX > 0.f) ? std::min(g_cfg.goalStopX, stopX) : stopX)
                 : g_cfg.goalStopX;
