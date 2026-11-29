@@ -113,10 +113,11 @@ int main() {
         cf.summary.rangeEndX = 2450.25f;
         cf.summary.rangeStartTick = 120;
         cf.summary.rangeEndTick = 900;
-        ClickWindow a{0, 120, 132, false, 300.f, 105.f, 1, 2, 4, 0.0};
-        ClickWindow b{1, 500, 505, false, 950.f, 210.f, 0, 0, 1, 0.0};
+        ClickWindow a{0, 120, 132, false, false, 300.f, 105.f, 1, 2, 4, 0.0};
+        ClickWindow b{1, 500, 505, false, true, 950.f, 210.f, 0, 0, 1, 0.0};
         cf.clicks = {a, b};
         recomputeSummary(cf, 10);
+        CHECK(cf.summary.peakCps == 1.0);
         CHECK(writeCountFile(fakeSol, cf));
 
         CountSummary sumOut;
@@ -127,13 +128,35 @@ int main() {
         CHECK(std::abs(sumOut.rangeEndX - 2450.25f) < 1e-2f);
         CHECK(sumOut.rangeStartTick == 120 && sumOut.rangeEndTick == 900);
         CHECK(sumOut.hardness == cf.summary.hardness);
+        CHECK(sumOut.peakCps == 1.0);
         CHECK(std::abs(sumOut.precisionSigma - cf.summary.precisionSigma) < 1e-4);
 
         CountFile fullOut;
         CHECK(readCountFile(fakeSol, fullOut));
         CHECK(fullOut.clicks.size() == 2);
+        CHECK(!fullOut.clicks[0].isP2 && fullOut.clicks[1].isP2);
         CHECK(fullOut.clicks[1].window == 1 && fullOut.clicks[1].pressTick == 500);
-        CHECK(deleteLevelCounts(tmpDir.string(), 999999) == 1);
+
+        // Legacy 11-column .fpc compatibility (no isP2 column, no peakCps header)
+        {
+            const std::string legacySol = (tmpDir / "solution_lv999999_legacy.txt").string();
+            {
+                std::ofstream lf(countFilePath(legacySol), std::ios::binary | std::ios::trunc);
+                lf << "fpc_v=1\n"
+                   << "totalClicks=1\n"
+                   << "countedClicks=1\n"
+                   << "precisionSigma=12.5\n"
+                   << "hardness=3\n"
+                   << "bins=0,1,0,0,0,0,0,0,0,0,0,0,0,0,0\n"
+                   << "c,0,240,245,0,300,105,0,1,2,12.5\n";
+            }
+            CountFile legOut;
+            CHECK(readCountFile(legacySol, legOut));
+            CHECK(legOut.clicks.size() == 1 && !legOut.clicks[0].isP2 && legOut.clicks[0].window == 2);
+            CHECK(legOut.summary.peakCps == 0.0 && legOut.summary.hardness == 3);
+        }
+
+        CHECK(deleteLevelCounts(tmpDir.string(), 999999) == 2);
         std::error_code ec;
         std::filesystem::remove_all(tmpDir, ec);
     }
@@ -153,6 +176,26 @@ int main() {
         const double lBase = computePrecisionSigma(baseClicks, baseClicks.size(), 10, 0);
         const double lShifted = computePrecisionSigma(shiftedClicks, shiftedClicks.size(), 10, 12000);
         CHECK(lBase > 0.0 && std::abs(lBase - lShifted) < 1e-9);
+    }
+
+    // 8. Peak CPS sliding 240-tick window ignores releases and counts P1+P2 presses.
+    {
+        CountFile cf;
+        for (int i = 0; i < 5; ++i) {
+            ClickWindow p;
+            p.index = i * 2;
+            p.pressTick = 1000 + i * 30;
+            p.isP2 = (i % 2 == 1);
+            p.window = 3;
+            cf.clicks.push_back(p);
+            ClickWindow r = p;
+            r.index = i * 2 + 1;
+            r.pressTick += 10;
+            r.isRelease = true;
+            cf.clicks.push_back(r);
+        }
+        recomputeSummary(cf, 10);
+        CHECK(cf.summary.peakCps == 5.0);
     }
 
     if (g_fail) {

@@ -53,6 +53,7 @@ inline int g_maxHudWin = 10;
 inline bool g_countReleases = false;
 inline bool g_dingEnabled = true;
 inline bool g_showTrajectory = false;
+inline bool g_twoPlayer = false;
 
 inline int g_cutoffTick = -1;
 inline float g_cutoffX = -1.f;
@@ -67,9 +68,12 @@ inline bool g_pendingStartSeek = false;
 
 // Active dataset (during probing or replay viewing)
 inline CountFile g_file;
+inline std::vector<InputCmd> g_sortedPlanInputs;
 inline std::vector<std::shared_ptr<cpflight::Rec>> g_cps;
-inline std::vector<std::pair<float, float>> g_baselinePath;   // every 4 ticks: (x, y)
-inline std::vector<BaselineSample> g_baselineSamples;         // per-tick telemetry for recovery pilot
+inline std::vector<std::pair<float, float>> g_baselinePath;    // every 4 ticks: (x, y) for P1
+inline std::vector<std::pair<float, float>> g_baselinePath2;   // every 4 ticks: (x, y) for P2
+inline std::vector<BaselineSample> g_baselineSamples;          // per-tick P1 telemetry
+inline std::vector<BaselineSample> g_baselineSamples2;         // per-tick P2 telemetry
 inline int g_baselineEndTick = 0;
 
 // Probing loop cursor & visual feedback
@@ -90,13 +94,14 @@ inline int g_curCpIdx = -2;   // cached verified checkpoint index for current cl
 
 // Closed-loop flight recovery pilot state (Tier 2 probes in Ship/Wave/UFO/Swing)
 inline bool g_recoveryMode = false;
+inline bool g_recoveryP2 = false;
 inline int g_recLock1Start = 0;
 inline int g_recLock1End = -1;
 inline bool g_recLock1Down = false;
 inline int g_recLock2Start = 0;
 inline int g_recLock2End = -1;
 inline bool g_recLock2Down = false;
-inline int g_recoveryCurDown = 0;
+inline int g_recoveryCurDown[2] = {0, 0};
 inline int g_recoveryLastTapTick = -100;
 
 // Viewing replay state (ding dedup + cached HUD state)
@@ -170,6 +175,7 @@ inline void reset() {
     g_cutoffTick = -1;
     g_cutoffX = -1.f;
     g_stopPct = 0.f;
+    g_twoPlayer = false;
     g_rangeStartIdx = -1;
     g_rangeEndIdx = -1;
     g_rangeStartX = -1.f;
@@ -177,8 +183,11 @@ inline void reset() {
     g_rangeStartTick = -1;
     g_pendingStartSeek = false;
     g_file = CountFile{};
+    g_sortedPlanInputs.clear();
     g_baselinePath.clear();
+    g_baselinePath2.clear();
     g_baselineSamples.clear();
+    g_baselineSamples2.clear();
     g_baselineEndTick = 0;
     g_curClick = 0;
     g_probeDir = -1;
@@ -192,13 +201,15 @@ inline void reset() {
     g_probeDoneClicks = 0;
     g_curCpIdx = -2;
     g_recoveryMode = false;
+    g_recoveryP2 = false;
     g_recLock1Start = 0;
     g_recLock1End = -1;
     g_recLock1Down = false;
     g_recLock2Start = 0;
     g_recLock2End = -1;
     g_recLock2Down = false;
-    g_recoveryCurDown = 0;
+    g_recoveryCurDown[0] = 0;
+    g_recoveryCurDown[1] = 0;
     g_recoveryLastTapTick = -100;
     g_lastDingTick = -1;
     g_lastDingClickIdx = -1;
@@ -209,42 +220,53 @@ inline void reset() {
 inline void buildClicksFromPlan(const std::vector<InputCmd>& plan, bool includeReleases, std::vector<ClickWindow>& out) {
     out.clear();
     struct Span { int press; int release; };
-    std::vector<Span> spans;
-    bool down = false;
+    std::vector<Span> spans[2];
+    bool down[2] = {false, false};
     for (const auto& cmd : plan) {
-        if (cmd.p2) continue;
-        if (cmd.down && !down) {
-            down = true;
-            spans.push_back({cmd.step, INT_MAX});
-        } else if (!cmd.down && down) {
-            down = false;
-            if (!spans.empty()) spans.back().release = cmd.step;
+        const int p = cmd.p2 ? 1 : 0;
+        if (cmd.down && !down[p]) {
+            down[p] = true;
+            spans[p].push_back({cmd.step, INT_MAX});
+        } else if (!cmd.down && down[p]) {
+            down[p] = false;
+            if (!spans[p].empty()) spans[p].back().release = cmd.step;
         }
     }
-    for (size_t j = 0; j < spans.size(); ++j) {
-        const int nextPress = (j + 1 < spans.size()) ? spans[j + 1].press : INT_MAX;
-        const int prevBound = (j == 0) ? 0
-            : (spans[j - 1].release < INT_MAX ? spans[j - 1].release + 1 : spans[j - 1].press + 1);
+    for (int p = 0; p < 2; ++p) {
+        const bool isP2 = (p == 1);
+        for (size_t j = 0; j < spans[p].size(); ++j) {
+            const int nextPress = (j + 1 < spans[p].size()) ? spans[p][j + 1].press : INT_MAX;
+            const int prevBound = (j == 0) ? 0
+                : (spans[p][j - 1].release < INT_MAX ? spans[p][j - 1].release + 1 : spans[p][j - 1].press + 1);
 
-        ClickWindow cw;
-        cw.index = static_cast<int>(out.size());
-        cw.pressTick = spans[j].press;
-        cw.releaseTick = (spans[j].release < INT_MAX) ? spans[j].release : spans[j].press;
-        cw.isRelease = false;
-        cw.prevBoundTick = prevBound;
-        cw.nextPressTick = nextPress;
-        out.push_back(cw);
+            ClickWindow cw;
+            cw.pressTick = spans[p][j].press;
+            cw.releaseTick = (spans[p][j].release < INT_MAX) ? spans[p][j].release : spans[p][j].press;
+            cw.isRelease = false;
+            cw.isP2 = isP2;
+            cw.prevBoundTick = prevBound;
+            cw.nextPressTick = nextPress;
+            out.push_back(cw);
 
-        if (includeReleases && spans[j].release < INT_MAX) {
-            ClickWindow rel;
-            rel.index = static_cast<int>(out.size());
-            rel.pressTick = spans[j].release;
-            rel.releaseTick = spans[j].release;
-            rel.isRelease = true;
-            rel.prevBoundTick = spans[j].press + 1;
-            rel.nextPressTick = nextPress;
-            out.push_back(rel);
+            if (includeReleases && spans[p][j].release < INT_MAX) {
+                ClickWindow rel;
+                rel.pressTick = spans[p][j].release;
+                rel.releaseTick = spans[p][j].release;
+                rel.isRelease = true;
+                rel.isP2 = isP2;
+                rel.prevBoundTick = spans[p][j].press + 1;
+                rel.nextPressTick = nextPress;
+                out.push_back(rel);
+            }
         }
+    }
+    std::stable_sort(out.begin(), out.end(), [](const ClickWindow& a, const ClickWindow& b) {
+        if (a.pressTick != b.pressTick) return a.pressTick < b.pressTick;
+        if (a.isP2 != b.isP2) return !a.isP2 && b.isP2;
+        return !a.isRelease && b.isRelease;
+    });
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i].index = static_cast<int>(i);
     }
 }
 
@@ -336,7 +358,7 @@ inline void requestEarlyAbort() {
 }
 
 // Called every tick during Phase A baseline replay before advancing.
-inline void recordBaselineTick(int tick, PlayerObject* p) {
+inline void recordBaselineTick(int tick, PlayerObject* p, PlayerObject* p2 = nullptr) {
     if (g_mode != Mode::CountingBaseline || !p) return;
     const float px = p->getPositionX();
     const float py = p->getPositionY();
@@ -350,35 +372,45 @@ inline void recordBaselineTick(int tick, PlayerObject* p) {
         if (g_baselinePath.empty() || g_baselinePath.size() < 200000) {
             g_baselinePath.emplace_back(px, py);
         }
-    }
-    if (tick >= 0 && tick < 2000000) {
-        if (static_cast<size_t>(tick) >= g_baselineSamples.size()) {
-            g_baselineSamples.resize(static_cast<size_t>(tick) + 1);
+        if (p2 && (g_baselinePath2.empty() || g_baselinePath2.size() < 200000)) {
+            g_baselinePath2.emplace_back(p2->getPositionX(), p2->getPositionY());
         }
-        auto& bs = g_baselineSamples[tick];
-        bs.y = py;
-        bs.vy = static_cast<float>(p->m_yVelocity);
-        bs.mode = playerModeCode(p);
-        bs.upsideDown = p->m_isUpsideDown;
-        bs.onGround = p->m_isOnGround;
     }
-    // Latch exact world positions at each click's pressTick.
-    for (auto& c : g_file.clicks) {
-        if (c.pressTick == tick) {
-            c.x = px;
-            c.y = py;
+    auto captureSample = [](std::vector<BaselineSample>& samples, int t, PlayerObject* pl) {
+        if (!pl || t < 0 || t >= 2000000) return;
+        if (static_cast<size_t>(t) >= samples.size()) {
+            samples.resize(static_cast<size_t>(t) + 1);
         }
+        auto& bs = samples[t];
+        bs.y = pl->getPositionY();
+        bs.vy = static_cast<float>(pl->m_yVelocity);
+        bs.mode = playerModeCode(pl);
+        bs.upsideDown = pl->m_isUpsideDown;
+        bs.onGround = pl->m_isOnGround;
+    };
+    captureSample(g_baselineSamples, tick, p);
+    if (p2) captureSample(g_baselineSamples2, tick, p2);
+
+    // Latch exact world positions at each click's pressTick (per player).
+    auto it = std::lower_bound(g_file.clicks.begin(), g_file.clicks.end(), tick,
+                               [](const ClickWindow& c, int t) { return c.pressTick < t; });
+    for (; it != g_file.clicks.end() && it->pressTick == tick; ++it) {
+        PlayerObject* target = (it->isP2 && p2) ? p2 : p;
+        it->x = target->getPositionX();
+        it->y = target->getPositionY();
     }
 }
 
-inline void onBaselineComplete(int endTick, float endPct) {
+inline void onBaselineComplete(int endTick, float endPct, bool twoPlayerLevel = false) {
     if (g_mode != Mode::CountingBaseline) return;
     g_baselineEndTick = std::max(1, endTick);
     g_stopPct = endPct;
+    g_twoPlayer = twoPlayerLevel;
     const bool hasStartBound = (g_rangeStartX > 0.f);
     std::vector<ClickWindow> kept;
     kept.reserve(g_file.clicks.size());
     for (auto& c : g_file.clicks) {
+        if (c.isP2 && !twoPlayerLevel) continue;
         if (c.pressTick > g_baselineEndTick) continue;
         if (hasStartBound && (g_rangeStartTick < 0 || c.pressTick < g_rangeStartTick)) continue;
         if (!c.isRelease && c.releaseTick < c.pressTick) c.releaseTick = g_baselineEndTick;
@@ -387,6 +419,17 @@ inline void onBaselineComplete(int endTick, float endPct) {
         kept.push_back(c);
     }
     g_file.clicks = std::move(kept);
+    g_sortedPlanInputs.clear();
+    g_sortedPlanInputs.reserve(g_cfg.inputs.size());
+    for (const auto& cmd : g_cfg.inputs) {
+        if (cmd.p2 && !twoPlayerLevel) continue;
+        g_sortedPlanInputs.push_back(cmd);
+    }
+    std::stable_sort(g_sortedPlanInputs.begin(), g_sortedPlanInputs.end(),
+                     [](const InputCmd& a, const InputCmd& b) {
+                         if (a.step != b.step) return a.step < b.step;
+                         return !a.p2 && b.p2;
+                     });
     g_file.summary.totalClicks = static_cast<int>(g_file.clicks.size());
     g_file.summary.rangePartial = (g_rangeStartIdx >= 0 || g_rangeEndIdx >= 0);
     g_file.summary.rangeStartIdx = g_rangeStartIdx;
@@ -440,66 +483,90 @@ inline void feedProbeInputs(GJBaseGameLayer* gl, int tick) {
     if (!gl || !g_probingStep) return;
     while (g_probeCursor < g_probeInputs.size() && g_probeInputs[g_probeCursor].step <= tick) {
         const auto& in = g_probeInputs[g_probeCursor];
-        if (!in.p2) {
+        if (!in.p2 || g_twoPlayer) {
             g_injecting = true;
-            gl->handleButton(in.down, 1, true);
+            gl->handleButton(in.down, 1, !in.p2);
             g_injecting = false;
-            g_recoveryCurDown = in.down ? 1 : 0;
+            g_recoveryCurDown[in.p2 ? 1 : 0] = in.down ? 1 : 0;
         }
         ++g_probeCursor;
     }
 }
 
 // Closed-loop flight recovery pilot: obeys committed shift window strictly first, then
-// steers Ship/Wave/UFO/Swing back toward the recorded baseline corridor.
-inline void feedRecoveryInput(GJBaseGameLayer* gl, PlayerObject* p, int tick) {
-    if (!gl || !p || !g_probingStep) return;
+// steers Ship/Wave/UFO/Swing back toward the recorded baseline corridor (for P1 or P2),
+// while continuing to feed scheduled inputs for the partner player in 2-player mode.
+inline void feedRecoveryInput(GJBaseGameLayer* gl, PlayerObject* p1, PlayerObject* p2, int tick) {
+    if (!gl || !p1 || !g_probingStep) return;
     if (tick < g_recLock1Start) {
         feedProbeInputs(gl, tick);
         return;
     }
-    auto applyDown = [&](bool down) {
-        if ((g_recoveryCurDown != 0) != down) {
+    const bool recP2 = g_recoveryP2 && g_twoPlayer && p2;
+    PlayerObject* p = recP2 ? p2 : p1;
+    const auto& samples = (recP2 && !g_baselineSamples2.empty()) ? g_baselineSamples2 : g_baselineSamples;
+    const int pSlot = recP2 ? 1 : 0;
+    const uint8_t m = playerModeCode(p);
+    const bool locked = (tick <= g_recLock1End) || (g_recLock2End >= 0 && tick <= g_recLock2End);
+    const bool inFlight = locked || isFlightMode(m);
+
+    auto applyDownSlot = [&](int slot, bool down) {
+        if ((g_recoveryCurDown[slot] != 0) != down) {
             g_injecting = true;
-            gl->handleButton(down, 1, true);
+            gl->handleButton(down, 1, slot == 0);
             g_injecting = false;
-            g_recoveryCurDown = down ? 1 : 0;
+            g_recoveryCurDown[slot] = down ? 1 : 0;
         }
     };
+
+    // Always keep partner player's baseline inputs synchronized; also drain stale edges for the
+    // recovering player while the closed-loop pilot owns it, or feed them once back on ground modes.
+    while (g_probeCursor < g_probeInputs.size() && g_probeInputs[g_probeCursor].step <= tick) {
+        const auto& in = g_probeInputs[g_probeCursor];
+        if (in.p2 != recP2) {
+            if (!in.p2 || g_twoPlayer) {
+                applyDownSlot(in.p2 ? 1 : 0, in.down);
+            }
+        } else if (!inFlight && in.step == tick) {
+            applyDownSlot(pSlot, in.down);
+        }
+        ++g_probeCursor;
+    }
+
     if (tick <= g_recLock1End) {
-        applyDown(g_recLock1Down);
+        applyDownSlot(pSlot, g_recLock1Down);
         return;
     }
     if (g_recLock2End >= 0 && tick <= g_recLock2End) {
-        applyDown(g_recLock2Down);
+        applyDownSlot(pSlot, g_recLock2Down);
         return;
     }
-    if (g_baselineSamples.empty()) return;
-    const int idx = std::clamp(tick, 0, static_cast<int>(g_baselineSamples.size()) - 1);
-    const BaselineSample& target = g_baselineSamples[idx];
+    if (!isFlightMode(m) || samples.empty()) return;
+
+    const int idx = std::clamp(tick, 0, static_cast<int>(samples.size()) - 1);
+    const BaselineSample& target = samples[idx];
     const float y = p->getPositionY();
     const float vy = static_cast<float>(p->m_yVelocity);
     const float dir = p->m_isUpsideDown ? -1.f : 1.f;
-    const uint8_t m = playerModeCode(p);
 
     if (m == 4) {
         // Wave: tight proportional follower
         const float err = (target.y - y) * dir;
-        if (err > 1.2f) applyDown(true);
-        else if (err < -1.2f) applyDown(false);
+        if (err > 1.2f) applyDownSlot(pSlot, true);
+        else if (err < -1.2f) applyDownSlot(pSlot, false);
     } else if (m == 1) {
         // Ship: PD velocity + height controller
         const float err = (target.y - y) * dir + 14.0f * (target.vy - vy) * dir;
-        applyDown(err > 0.f);
+        applyDownSlot(pSlot, err > 0.f);
     } else if (m == 7) {
         // Swing: toggle pulse when heading away from target height/velocity
         const float err = (target.y - y) * dir + 12.0f * (target.vy - vy) * dir;
         const bool wantTap = (err > 3.5f) && (tick - g_recoveryLastTapTick >= 4);
         if (wantTap) {
             g_recoveryLastTapTick = tick;
-            applyDown(true);
+            applyDownSlot(pSlot, true);
         } else {
-            applyDown(false);
+            applyDownSlot(pSlot, false);
         }
     } else if (m == 3) {
         // UFO: jump pulse when below corridor and not rising fast
@@ -507,19 +574,9 @@ inline void feedRecoveryInput(GJBaseGameLayer* gl, PlayerObject* p, int tick) {
         const float vyErr = (target.vy - vy) * dir;
         if (yErr > 4.5f && vyErr > -0.5f && (tick - g_recoveryLastTapTick >= 7)) {
             g_recoveryLastTapTick = tick;
-            applyDown(true);
+            applyDownSlot(pSlot, true);
         } else {
-            applyDown(false);
-        }
-    } else {
-        // Non-flight portal reached: resume following baseline edges >= tick
-        while (g_probeCursor < g_probeInputs.size() && g_probeInputs[g_probeCursor].step < tick) {
-            ++g_probeCursor;
-        }
-        while (g_probeCursor < g_probeInputs.size() && g_probeInputs[g_probeCursor].step == tick) {
-            const auto& in = g_probeInputs[g_probeCursor];
-            if (!in.p2) applyDown(in.down);
-            ++g_probeCursor;
+            applyDownSlot(pSlot, false);
         }
     }
 }
@@ -711,15 +768,17 @@ inline void updateOverlay(cocos2d::CCNode* sceneParent, PlayLayer* pl, float lef
         }
         dn->setVisible(true);
         dn->clear();
-        // Local baseline path window around active click
+        // Local baseline path window around active click (uses P2 path when probing a P2 click)
         if (g_curClick < g_file.clicks.size()) {
-            const float cx = g_file.clicks[g_curClick].x;
+            const auto& activeCw = g_file.clicks[g_curClick];
+            const float cx = activeCw.x;
+            const auto& bpath = (activeCw.isP2 && !g_baselinePath2.empty()) ? g_baselinePath2 : g_baselinePath;
             const ccColor4F baseCol{0.25f, 0.90f, 0.35f, 0.65f};
-            for (size_t i = 1; i < g_baselinePath.size(); ++i) {
-                if (g_baselinePath[i].first < cx - 360.f) continue;
-                if (g_baselinePath[i - 1].first > cx + 520.f) break;
-                dn->drawSegment(ccp(g_baselinePath[i - 1].first, g_baselinePath[i - 1].second),
-                                ccp(g_baselinePath[i].first, g_baselinePath[i].second), 1.5f, baseCol);
+            for (size_t i = 1; i < bpath.size(); ++i) {
+                if (bpath[i].first < cx - 360.f) continue;
+                if (bpath[i - 1].first > cx + 520.f) break;
+                dn->drawSegment(ccp(bpath[i - 1].first, bpath[i - 1].second),
+                                ccp(bpath[i].first, bpath[i].second), 1.5f, baseCol);
             }
         }
         // Probe curve & blue hitbox square

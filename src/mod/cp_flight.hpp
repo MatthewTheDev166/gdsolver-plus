@@ -482,6 +482,7 @@ struct Rec {
     psnap::Touch touch;
     bool damageVerified = true;
     int held = 0;
+    int held2 = 0;
     int oobLatch = 0;
     // the input cursors as the flight had them
     size_t nextInput = 0, nextToggle = 0;

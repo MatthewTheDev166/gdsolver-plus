@@ -2068,16 +2068,24 @@ protected:
                                             : (h <= 6) ? ccColor3B{255, 230, 85}
                                             : (h <= 8) ? ccColor3B{255, 155, 65}
                                                        : ccColor3B{255, 75, 75};
-                    char sBuf[180];
+                    char sBuf[220];
                     const int b34 = cs.bins[3] + cs.bins[4];
                     const int b510 = cs.bins[5] + cs.bins[6] + cs.bins[7] + cs.bins[8] + cs.bins[9] + cs.bins[10];
                     const std::string rngTag = cs.rangePartial
                         ? (" | " + formatRangeSpan(cs.rangeStartIdx, cs.rangeEndIdx))
                         : std::string();
+                    char sigTag[40] = "";
+                    if (cs.precisionSigma > 0.0) {
+                        std::snprintf(sigTag, sizeof(sigTag), " (%.0f sig/s)", cs.precisionSigma);
+                    }
+                    char cpsTag[32] = "";
+                    if (cs.peakCps > 0.0) {
+                        std::snprintf(cpsTag, sizeof(cpsTag), "  |  %.0f CPS", cs.peakCps);
+                    }
                     std::snprintf(sBuf, sizeof(sBuf),
-                                  "Hardness: %d / 10  |  1f:%d  2f:%d  3-4f:%d  5-10f:%d%s%s",
-                                  h, cs.bins[1], cs.bins[2], b34, b510,
-                                  rngTag.c_str(),
+                                  "Hardness: %d / 10%s  |  1f:%d  2f:%d  3-4f:%d  5-10f:%d%s%s%s",
+                                  h, sigTag, cs.bins[1], cs.bins[2], b34, b510,
+                                  cpsTag, rngTag.c_str(),
                                   cs.earlyExit ? " [Partial]" : "");
                     m_countStats->setString(sBuf);
                     m_countStats->setColor(tierCol);

@@ -20,13 +20,14 @@ struct ClickWindow {
     int pressTick = 0;
     int releaseTick = 0;
     bool isRelease = false;
+    bool isP2 = false;
     float x = 0.f;
     float y = 0.f;
     int earlyOk = 0;
     int lateOk = 0;
     int window = 1;
     double progPrecision = 0.0;
-    // Non-serialized neighbor bounds computed from paired P1 press spans.
+    // Non-serialized neighbor bounds computed from paired per-player press spans.
     int prevBoundTick = 0;
     int nextPressTick = 0;
 };
@@ -41,6 +42,7 @@ struct CountSummary {
     float stopPct = 0.f;
     int maxWinUsed = 10;
     double precisionSigma = 0.0;
+    double peakCps = 0.0;
     int hardness = 1;
     bool rangePartial = false;
     int rangeStartIdx = -1;
@@ -138,7 +140,7 @@ inline int computeHardness1To10(double precisionSigma) {
     return std::clamp(static_cast<int>(std::lround(raw)), 1, 10);
 }
 
-// Recomputes bins, progressive prefix precision, final precisionSigma, and hardness for `cf`.
+// Recomputes bins, progressive prefix precision, final precisionSigma, peakCps, and hardness for `cf`.
 inline void recomputeSummary(CountFile& cf, int maxWin) {
     maxWin = std::clamp(maxWin, 1, 15);
     cf.summary.bins.fill(0);
@@ -146,8 +148,11 @@ inline void recomputeSummary(CountFile& cf, int maxWin) {
     cf.summary.countedClicks = static_cast<int>(cf.clicks.size());
 
     double lastSigma = 0.0;
+    std::vector<int> pressTicks;
+    pressTicks.reserve(cf.clicks.size());
     for (size_t i = 0; i < cf.clicks.size(); ++i) {
         auto& c = cf.clicks[i];
+        if (!c.isRelease) pressTicks.push_back(c.pressTick);
         if (c.window >= 1 && c.window <= 15) {
             ++cf.summary.bins[c.window];
         }
@@ -156,6 +161,14 @@ inline void recomputeSummary(CountFile& cf, int maxWin) {
         }
         c.progPrecision = lastSigma;
     }
+    std::sort(pressTicks.begin(), pressTicks.end());
+    size_t peak = 0;
+    size_t left = 0;
+    for (size_t right = 0; right < pressTicks.size(); ++right) {
+        while (pressTicks[right] - pressTicks[left] >= 240) ++left;
+        peak = std::max(peak, right - left + 1);
+    }
+    cf.summary.peakCps = static_cast<double>(peak);
     cf.summary.precisionSigma = lastSigma;
     cf.summary.hardness = computeHardness1To10(lastSigma);
     cf.summary.valid = true;
@@ -177,6 +190,7 @@ inline bool writeCountFile(const std::string& solPath, const CountFile& cf) {
         f << "stopPct=" << cf.summary.stopPct << "\n";
         f << "maxWinUsed=" << cf.summary.maxWinUsed << "\n";
         f << "precisionSigma=" << cf.summary.precisionSigma << "\n";
+        f << "peakCps=" << cf.summary.peakCps << "\n";
         f << "hardness=" << cf.summary.hardness << "\n";
         f << "rangePartial=" << (cf.summary.rangePartial ? 1 : 0) << "\n";
         f << "rangeStartIdx=" << cf.summary.rangeStartIdx << "\n";
@@ -194,7 +208,7 @@ inline bool writeCountFile(const std::string& solPath, const CountFile& cf) {
             f << "c," << c.index << "," << c.pressTick << "," << c.releaseTick << ","
               << (c.isRelease ? 1 : 0) << "," << c.x << "," << c.y << ","
               << c.earlyOk << "," << c.lateOk << "," << c.window << ","
-              << c.progPrecision << "\n";
+              << c.progPrecision << "," << (c.isP2 ? 1 : 0) << "\n";
         }
         if (!f.good()) return false;
     }
@@ -220,6 +234,7 @@ inline bool parseSummaryLine(const std::string& line, CountSummary& s) {
     else if (key == "stopPct") s.stopPct = std::strtof(val.c_str(), nullptr);
     else if (key == "maxWinUsed") s.maxWinUsed = std::clamp(std::atoi(val.c_str()), 1, 15);
     else if (key == "precisionSigma") s.precisionSigma = std::strtod(val.c_str(), nullptr);
+    else if (key == "peakCps") s.peakCps = std::strtod(val.c_str(), nullptr);
     else if (key == "hardness") s.hardness = std::clamp(std::atoi(val.c_str()), 1, 10);
     else if (key == "rangePartial") s.rangePartial = (std::atoi(val.c_str()) != 0);
     else if (key == "rangeStartIdx") s.rangeStartIdx = std::atoi(val.c_str());
@@ -266,11 +281,13 @@ inline bool readCountFile(const std::string& solPath, CountFile& out) {
         if (line.rfind("c,", 0) == 0) {
             ClickWindow c{};
             int rel = 0;
-            if (std::sscanf(line.c_str(), "c,%d,%d,%d,%d,%f,%f,%d,%d,%d,%lf",
+            int p2 = 0;
+            if (std::sscanf(line.c_str(), "c,%d,%d,%d,%d,%f,%f,%d,%d,%d,%lf,%d",
                             &c.index, &c.pressTick, &c.releaseTick, &rel,
                             &c.x, &c.y, &c.earlyOk, &c.lateOk, &c.window,
-                            &c.progPrecision) >= 9) {
+                            &c.progPrecision, &p2) >= 9) {
                 c.isRelease = (rel != 0);
+                c.isP2 = (p2 != 0);
                 out.clicks.push_back(c);
             }
         } else {

@@ -1420,7 +1420,9 @@ class $modify(PlayLayer) {
             return;
         }
         if (g_started && !g_sessionOver && !m_isPlatformer && framecount::isBaseline()) {
-            framecount::onBaselineComplete(static_cast<int>(g_tick), this->getCurrentPercent());
+            const bool twoPlayerLevel = (this->m_levelSettings && this->m_levelSettings->m_twoPlayerMode)
+                                     || (this->m_level && this->m_level->m_twoPlayerMode);
+            framecount::onBaselineComplete(static_cast<int>(g_tick), this->getCurrentPercent(), twoPlayerLevel);
             this->m_levelEndAnimationStarted = false;
             *(reinterpret_cast<uint8_t*>(this) + gdoff::kPlayLayerEndLatch) = 0;
             g_cfg.fastloops = 0;
